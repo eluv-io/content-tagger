@@ -275,12 +275,12 @@ class TagContainer:
     def _errors(self) -> list[Error]:
         """Get error messages reported by the container."""
         self._parse_new_output()
-        return deepcopy(self._cached_errors)
+        return list(self._cached_errors)
 
     def _progress(self) -> list[Progress]:
         """Get progress reports from the container (which files are fully processed)."""
         self._parse_new_output()
-        return deepcopy(self._cached_progress)
+        return list(self._cached_progress)
 
     def _progress_ratio_value(self) -> float | None:
         """Get the most recent progress ratio (0 to 1) reported by the container."""
