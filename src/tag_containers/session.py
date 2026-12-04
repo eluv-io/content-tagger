@@ -15,13 +15,8 @@ SessionStatus = Literal["pending", "running", "done", "failed", "stopped"]
 
 class TagSession:
     """
-    One tagging job, as the tagger sees it.
-
-    Media and eof are buffered until the TagSessionManager attaches the session to a runtime. Messages read
-    from the runtime are cached, so they stay readable after the session ends.
-
-    The session tracks its own status: a failed runtime call fails it, and stop() cancels it. The manager only
-    attaches it and watches status() to free its slot.
+    Represents the interface between the tagger worker and a single job running on a container: adding new media to the job and getting
+    back tags and other messages. 
     """
 
     def __init__(self, session_id: str):
