@@ -39,7 +39,7 @@ class ContainerSpec:
 @dataclass
 class ContainerRequest:
     """
-    Args struct for getting a TagContainer from the ContainerFactory
+    Args struct for getting a TagSession from the ContainerFactory
     """
 
     # e.g: "caption", "asr" (same model handle used in the API)

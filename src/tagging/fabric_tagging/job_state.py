@@ -2,7 +2,7 @@ import threading
 from dataclasses import dataclass, field
 
 from src.tagging.fabric_tagging.model import *
-from src.tag_containers.containers import TagContainer
+from src.tag_containers.session import TagSession
 from src.fetch.model import *
 from src.tagging.uploading.uploader import Uploader
 from src.tagging.fabric_tagging.media_state import MediaState
@@ -15,7 +15,7 @@ class JobState:
     taghandle: str
     media: MediaState
     uploader: Uploader
-    container: TagContainer
+    container: TagSession
     # callers can pass an event to be notified when tagging is done
     tagging_done: threading.Event
     fetch_retry_count: int
@@ -28,7 +28,7 @@ class JobState:
     def starting(
         media: MediaState,
         uploader: Uploader,
-        container: TagContainer,
+        container: TagSession,
     ) -> "JobState":
         """Create a JobState in starting state."""
         return JobState(

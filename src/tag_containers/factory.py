@@ -8,7 +8,7 @@ import requests
 
 from src.common.http import raise_for_status
 from src.tag_containers.model import RegistryConfig, ContainerSpec
-from src.tag_containers.containers import *
+from src.tag_containers.session import TagSession
 from src.tag_containers.model import ContainerRequest
 
 logger = logger.bind(name="Container Factory")
@@ -24,7 +24,7 @@ class ContainerFactory:
         os.makedirs(self.cfg.base_dir, exist_ok=True)
         os.makedirs(self.cfg.cache_dir, exist_ok=True)
 
-    def get(self, req: ContainerRequest) -> TagContainer:
+    def get(self, req: ContainerRequest) -> TagSession:
         if req.job_id is not None:
             jobid = req.job_id
         else:
@@ -50,7 +50,7 @@ class ContainerFactory:
             env=self._env(),
         )
 
-        return TagContainer(self.pclient, ccfg)
+        return TagSession(jobid)
 
     def _env(self) -> dict[str, str]:
         env = dict(self.cfg.env)

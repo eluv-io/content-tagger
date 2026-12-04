@@ -11,7 +11,7 @@ import json
 from src.common.logging.timing import timeit
 
 from src.fetch.model import *
-from src.tag_containers.containers import TagContainer
+from src.tag_containers.session import TagSession
 from src.tag_containers.model import ContainerRequest, Progress
 from src.tag_containers.factory import ContainerFactory
 from src.tagging.fabric_tagging.source_resolver import SourceResolver
@@ -508,7 +508,7 @@ class TaggerWorker:
         # Request transition to complete phase
         self._submit(EnterCompletePhase(job_id=jobid))
 
-    def _log_container_failure(self, container: TagContainer, reason: Exception | None, container_errors: list) -> None:
+    def _log_container_failure(self, container: TagSession, reason: Exception | None, container_errors: list) -> None:
         report = [f"reason: {reason}"]
         if container_errors:
             report.append("errors reported by container:")

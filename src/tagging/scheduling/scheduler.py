@@ -6,7 +6,7 @@ import threading
 import queue
 
 from src.common.errors import BadRequestError
-from src.tag_containers.containers import TagContainer
+from src.tag_containers.session import TagSession
 from src.common.model import SystemResources
 from src.tagging.scheduling.model import *
 from src.tagging.scheduling.state import *
@@ -43,13 +43,13 @@ class ContainerScheduler:
 
     def start(
         self, 
-        container: TagContainer,
+        container: TagSession,
         finished: threading.Event | None = None
     ) -> str:
         """Starts a job by enqueueing the container, and returns uuid for the job.
         
         Args:
-            container: TagContainer to run
+            container: TagSession to run
             finished: Optional threading.Event. If provided, this will be set when job completes or fails.
                 Useful for triggering downstream tasks.
         """

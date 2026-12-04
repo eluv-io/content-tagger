@@ -36,6 +36,19 @@ networking, so `localhost` URLs work for test stubs.
 
 ---
 
+### **TagSession** (`session.py`)
+
+One tagging job as the tagger sees it, with no container lifecycle. It buffers media and eof until
+the `TagSessionManager` attaches it to a runtime's `SessionAPI` (`runtime/abstract.py`), then
+forwards them. It reads the session's messages from `next_offset` on demand, parses them into
+`ModelTag`/`Progress`/`Error`, and caches them so they stay readable after the session ends.
+
+**Status:** `pending` (not attached) → `running` → `done` | `failed` | `stopped`. The session sets
+its own status: a failed runtime call fails it and `stop()` deletes it on the runtime. The manager
+only calls `attach(api)` and watches `status()` to free the runtime slot.
+
+---
+
 ### **LiveTagContainer**
 
 An implementation of `TagContainer` that supports **live mode**, maintaining an open UNIX domain socket for dynamic media input.
