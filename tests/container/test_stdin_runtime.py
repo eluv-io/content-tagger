@@ -7,7 +7,7 @@ import podman
 import pytest
 
 from src.common.content import Content
-from src.common.model import ModelConfig, SystemResources
+from src.common.model import SystemResources
 from src.tag_containers.runtime.abstract import ContainerRuntime
 from src.tag_containers.runtime.model import MediaItem, SessionSpec
 from src.tag_containers.runtime.stdin import StdinRuntime
@@ -50,8 +50,8 @@ def runtime(temp_dir, media_root) -> Iterator[ContainerRuntime]:
     os.makedirs(cache_dir, exist_ok=True)
     rt: ContainerRuntime = StdinRuntime(
         pclient=podman.PodmanClient(),
-        name="test_stdin_runtime",
-        model_config=ModelConfig(image=IMAGE, description="Test model", type="video", resources=SystemResources()),
+        image=IMAGE,
+        resources=SystemResources(),
         media_root=media_root,
         run_dir=os.path.join(temp_dir, "run"),
         cache_dir=cache_dir,

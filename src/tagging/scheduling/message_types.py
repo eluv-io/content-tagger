@@ -5,7 +5,7 @@ import queue
 from dataclasses import dataclass
 
 from src.tagging.scheduling.model import *
-from src.tag_containers.session import TagSession
+from src.tag_containers.runtime.abstract import ContainerRuntime
 
 class MessageType(Enum):
     START_JOB = "start_job"
@@ -25,8 +25,9 @@ class Message:
 
 @dataclass
 class StartJobRequest:
-    container: TagSession
-    finished: threading.Event | None = None
+    container: ContainerRuntime
+    log_context: dict
+    finished: threading.Event | None
 
 @dataclass
 class StopJobRequest:

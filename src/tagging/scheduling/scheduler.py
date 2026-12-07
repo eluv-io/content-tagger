@@ -6,7 +6,7 @@ import threading
 import queue
 
 from src.common.errors import BadRequestError
-from src.tag_containers.session import TagSession
+from src.tag_containers.runtime.abstract import ContainerRuntime
 from src.common.model import SystemResources
 from src.tagging.scheduling.model import *
 from src.tagging.scheduling.state import *
@@ -43,13 +43,15 @@ class ContainerScheduler:
 
     def start(
         self, 
-        container: TagSession,
+        container: ContainerRuntime,
+        log_context: dict,
         finished: threading.Event | None = None
     ) -> str:
         """Starts a job by enqueueing the container, and returns uuid for the job.
         
         Args:
-            container: TagSession to run
+            container: ContainerRuntime to run
+            log_context: fields added to every log about the job, e.g. {"model": ...}
             finished: Optional threading.Event. If provided, this will be set when job completes or fails.
                 Useful for triggering downstream tasks.
         """
@@ -60,13 +62,12 @@ class ContainerScheduler:
         if not self.check_capacity(required_resources):
             raise BadRequestError("Insufficient resources available to start job on this system.")
         
-        logger.info("Received request to start container", extra={
-            "container": container.name(),
-            "resources": required_resources
-        })
+        with logger.contextualize(**log_context):
+            logger.info("Received request to start container", extra={"resources": required_resources})
 
         request = StartJobRequest(
             container=container,
+            log_context=log_context,
             finished=finished
         )
         
@@ -184,7 +185,7 @@ class ContainerScheduler:
             for jobid in self.job_queue:
                 if jobid in self.jobs:
                     job = self.jobs[jobid]
-                    queued_jobs.append(f"{jobid[:8]}:{job.container.name()}")
+                    queued_jobs.append(f"{jobid[:8]}:{_label(job)}")
             logger.debug(f"Queued jobs: {queued_jobs}")
 
     def _handle_message(self, message: Message):
@@ -213,6 +214,7 @@ class ContainerScheduler:
         job_id = str(uuid.uuid4())
         job = ContainerJob(
             container=request.container,
+            log_context=request.log_context,
             jobstatus=ContainerJobStatus.starting(),
             gpus_used=[],
             finished=request.finished
@@ -221,10 +223,8 @@ class ContainerScheduler:
         self.jobs[job_id] = job
         self.job_queue.append(job_id)
         
-        logger.info("Job queued", extra={
-            "jobid": job_id,
-            "container": request.container.name(),
-        })
+        with logger.contextualize(**job.log_context):
+            logger.info("Job queued", extra={"jobid": job_id})
 
         assert message.response_queue is not None
         message.response_queue.put(job_id)
@@ -239,9 +239,12 @@ class ContainerScheduler:
             return
         
         job = self.jobs[request.jobid]
+        with logger.contextualize(**job.log_context):
+            self._stop_job(request, job, message)
 
-        log_fields = {"jobid": request.jobid[:8], "container": job.container.name(), "status": job.jobstatus.status}
-        
+    def _stop_job(self, request: StopJobRequest, job: ContainerJob, message: Message):
+        log_fields = {"jobid": request.jobid[:8], "status": job.jobstatus.status}
+
         if job.jobstatus.time_ended:
             logger.warning("stop requested for already stopped job", extra=log_fields)
             if message.response_queue:
@@ -299,7 +302,7 @@ class ContainerScheduler:
         jobid = message.data["jobid"]
         log_fields = {"jobid": jobid[:8]}
         if jobid in self.jobs:
-            log_fields["container"] = self.jobs[jobid].container.name()
+            log_fields.update(self.jobs[jobid].log_context)
             status = deepcopy(self.jobs[jobid].jobstatus)
         else:
             logger.warning("Status requested for unknown job", extra=log_fields)
@@ -309,9 +312,9 @@ class ContainerScheduler:
         message.response_queue.put(status)
 
     def _handle_get_summary(self, message: Message):
-        running = [job.container.name() for job in self.jobs.values()
+        running = [_label(job) for job in self.jobs.values()
                    if job.jobstatus.status == "Running" and not job.jobstatus.time_ended]
-        queued = [self.jobs[jobid].container.name() for jobid in self.job_queue if jobid in self.jobs]
+        queued = [_label(self.jobs[jobid]) for jobid in self.job_queue if jobid in self.jobs]
         assert message.response_queue is not None
         message.response_queue.put(SchedulerSummary(
             running=running,
@@ -337,8 +340,11 @@ class ContainerScheduler:
             return
         
         job = self.jobs[jobid]
+        with logger.contextualize(**job.log_context):
+            self._container_finished(jobid, job, exit_code)
 
-        log_fields = {"jobid": jobid[:8], "container": job.container.name(), "exit_code": exit_code}
+    def _container_finished(self, jobid: str, job: ContainerJob, exit_code: int):
+        log_fields = {"jobid": jobid[:8], "exit_code": exit_code}
         if job.jobstatus.time_ended:
             logger.warning("Received finished message for already finished job", extra=log_fields)
             return
@@ -350,7 +356,7 @@ class ContainerScheduler:
                 {"request": StopJobRequest(jobid, "Completed")}
             ))
         else:
-            error = RuntimeError(f"Container {job.container.name()} exited with code {exit_code}")
+            error = RuntimeError(f"Container exited with code {exit_code}")
             logger.info("tagging container failed, stopping job with error status", extra=log_fields)
             self._handle_stop_job(Message(
                 MessageType.STOP_JOB,
@@ -377,9 +383,12 @@ class ContainerScheduler:
 
     def _start_job(self, jobid: str) -> None:
         job = self.jobs[jobid]
-        
+        with logger.contextualize(**job.log_context):
+            self._start_job_container(jobid, job)
+
+    def _start_job_container(self, jobid: str, job: ContainerJob) -> None:
         if job.jobstatus.time_ended:
-            logger.warning("Attempted to start already finished job", extra={"jobid": jobid[:8], "container": job.container.name()})
+            logger.warning("Attempted to start already finished job", extra={"jobid": jobid[:8]})
             return
         
         # Reserve resources
@@ -387,7 +396,7 @@ class ContainerScheduler:
         
         job.jobstatus.status = "Running"
         
-        logger.info(f"Starting job {jobid}: {job.container.name()}")
+        logger.info(f"Starting job {jobid}")
 
         # Start container
         try:
@@ -397,7 +406,7 @@ class ContainerScheduler:
             gpu = job.gpus_used[0] if job.gpus_used else None
             job.container.start(gpu)
         except Exception as e:
-            logger.error(f"Failed to start job {jobid}\n{job.container.name()}: {e}")
+            logger.error(f"Failed to start job {jobid}: {e}")
             self._handle_stop_job(Message(
                 MessageType.STOP_JOB,
                 {"request": StopJobRequest(jobid, "Failed", e)}
@@ -516,3 +525,7 @@ class ContainerScheduler:
             available=SystemResources(dict(resources)),
             gpu_status=[False] * len(cfg.gpus)
         )
+
+def _label(job: ContainerJob) -> str:
+    """For logging"""
+    return ",".join(f"{k}={v}" for k, v in job.log_context.items())

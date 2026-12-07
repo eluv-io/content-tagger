@@ -5,11 +5,10 @@ from unittest.mock import Mock
 
 from src.tagging.scheduling.scheduler import ContainerScheduler
 from src.tagging.scheduling.model import SysConfig
-from src.tag_containers.containers import TagContainer
 
 
-class MockTagContainer(TagContainer):
-    """Mock TagContainer that simulates work"""
+class MockTagContainer:
+    """Fake ContainerRuntime that simulates work"""
     
     def __init__(self, work_duration: float = 0.1):
         self.work_duration = work_duration
@@ -41,9 +40,6 @@ class MockTagContainer(TagContainer):
             return 0
         return None
     
-    def name(self) -> str:
-        return "MockContainer"
-
     def required_resources(self) -> dict[str, int]:
         return self.resources
 
@@ -71,7 +67,7 @@ def test_start_job_with_sufficient_resources(system_tagger: ContainerScheduler):
     container = MockTagContainer()
     container.resources = {"A6000": 1, "cpu_juice": 2}
     
-    job_id = system_tagger.start(container)
+    job_id = system_tagger.start(container, log_context={"model": "mock"})
     
     assert job_id is not None
     assert isinstance(job_id, str)
@@ -90,14 +86,14 @@ def test_start_job_with_insufficient_resources(system_tagger: ContainerScheduler
     container.resources = {"cpu_juice": 5}  # More juice than available
     
     with pytest.raises(Exception):
-        system_tagger.start(container)
+        system_tagger.start(container, log_context={"model": "mock"})
 
 
 def test_job_completion_flow(system_tagger: ContainerScheduler):
     """Test that a job goes through the complete lifecycle"""
     container = MockTagContainer(work_duration=0.1)
     
-    job_id = system_tagger.start(container)
+    job_id = system_tagger.start(container, log_context={"model": "mock"})
     
     # Wait for job to complete
     timeout = 5.0
@@ -118,7 +114,7 @@ def test_stop_job(system_tagger: ContainerScheduler):
     """Test manually stopping a job"""
     container = MockTagContainer(work_duration=1.0)
     
-    job_id = system_tagger.start(container)
+    job_id = system_tagger.start(container, log_context={"model": "mock"})
     
     # Let it start
     time.sleep(0.1)
@@ -140,7 +136,7 @@ def test_multiple_jobs_queuing(system_tagger: ContainerScheduler):
     
     job_ids = []
     for container in containers:
-        job_id = system_tagger.start(container)
+        job_id = system_tagger.start(container, log_context={"model": "mock"})
         job_ids.append(job_id)
     
     # Check that some jobs are queued
@@ -164,7 +160,7 @@ def test_job_queue_processing(system_tagger: ContainerScheduler):
     
     job_ids = []
     for container in containers:
-        job_id = system_tagger.start(container)
+        job_id = system_tagger.start(container, log_context={"model": "mock"})
         job_ids.append(job_id)
     
     # Wait for all jobs to complete
@@ -196,7 +192,7 @@ def test_resource_allocation_and_cleanup(system_tagger: ContainerScheduler):
     # Check initial resources
     initial_resources = system_tagger.resource_state.available.copy()
     
-    job_id = system_tagger.start(container)
+    job_id = system_tagger.start(container, log_context={"model": "mock"})
 
     # Resources should be allocated
     mid_resources = system_tagger.resource_state.available
@@ -223,7 +219,7 @@ def test_shutdown_stops_all_jobs(system_tagger: ContainerScheduler):
     
     job_ids = []
     for container in containers:
-        job_id = system_tagger.start(container)
+        job_id = system_tagger.start(container, log_context={"model": "mock"})
         job_ids.append(job_id)
     
     # Let jobs start
@@ -242,7 +238,7 @@ def test_finished_event_notification(system_tagger: ContainerScheduler):
     container = MockTagContainer(work_duration=0.1)
     finished_event = threading.Event()
     
-    job_id = system_tagger.start(container, finished_event)
+    job_id = system_tagger.start(container, log_context={"model": "mock"}, finished=finished_event)
     
     # Wait for the event to be set
     assert finished_event.wait(timeout=2.0), "Finished event was not set"
@@ -263,7 +259,7 @@ def test_job_failure_handling(system_tagger: ContainerScheduler):
     container.start = failing_start
     resources = {"A6000": 1}
     
-    job_id = system_tagger.start(container)
+    job_id = system_tagger.start(container, log_context={"model": "mock"})
     
     # Wait for failure to be detected
     timeout = 2.0
@@ -283,7 +279,7 @@ def test_gpu_allocation(system_tagger: ContainerScheduler):
     """Test that GPU allocation works correctly"""
     container = MockTagContainer(work_duration=0.1)
     
-    job_id = system_tagger.start(container)
+    job_id = system_tagger.start(container, log_context={"model": "mock"})
     
     # Wait for job to start
     time.sleep(0.1)
@@ -300,7 +296,7 @@ def test_cpu_only_job(system_tagger: ContainerScheduler):
     container = MockTagContainer(work_duration=0.1)
     container.resources = {"cpu_juice": 2}
     
-    job_id = system_tagger.start(container)
+    job_id = system_tagger.start(container, log_context={"model": "mock"})
     
     # Wait for completion
     timeout = 2.0
@@ -323,7 +319,7 @@ def test_status_returns_copy(system_tagger: ContainerScheduler):
     """Test that status method returns a copy, not the original object"""
     container = MockTagContainer()
     
-    job_id = system_tagger.start(container)
+    job_id = system_tagger.start(container, log_context={"model": "mock"})
     
     status1 = system_tagger.status(job_id)
     status2 = system_tagger.status(job_id)
@@ -342,7 +338,7 @@ def test_stop_queued_job_doesnt_free_resources(system_tagger: ContainerScheduler
     
     job_ids = []
     for container in containers:
-        job_id = system_tagger.start(container)
+        job_id = system_tagger.start(container, log_context={"model": "mock"})
         job_ids.append(job_id)
     
     # Let the first jobs start and others queue
@@ -385,7 +381,7 @@ def test_stop_queued_job_doesnt_free_resources(system_tagger: ContainerScheduler
 
 def test_has_room_counts_running_and_waiting_containers(system_tagger: ContainerScheduler):
     for _ in range(3):
-        system_tagger.start(MockTagContainer(work_duration=1.0))
+        system_tagger.start(MockTagContainer(work_duration=1.0), log_context={"model": "mock"})
 
     # two are running on the gpus and one is waiting for them
     assert not system_tagger.has_room({"A6000": 1})

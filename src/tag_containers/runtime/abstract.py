@@ -57,9 +57,6 @@ class ContainerRuntime(Protocol):
     def required_resources(self) -> SystemResources:
         ...
 
-    def name(self) -> str:
-        ...
-
     def log_tail(self, n: int) -> list[str]:
         """Last n lines of the container's logs, shared by all its sessions."""
         ...

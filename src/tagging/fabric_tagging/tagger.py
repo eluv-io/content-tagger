@@ -248,7 +248,7 @@ class TaggerWorker:
             message.response_mailbox.put(Response(data=TagStartResult(job_id=jobid, started=False, message=f"A job with params {jobid} is already running"), error=None))
         else:
             # the container starts right away so the job holds its resources while it fetches
-            job.state.taghandle = self.system_tagger.start(job.state.container, job.state.tagging_done)
+            job.state.taghandle = self.system_tagger.start(job.state.container, log_context={"model": job.args.feature}, finished=job.state.tagging_done)
             self.jobstore.active_jobs[jobid] = job
             self._spawn(self._await_tagging, job)
 

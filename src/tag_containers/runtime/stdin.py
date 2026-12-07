@@ -10,7 +10,7 @@ from urllib.parse import unquote
 from podman import PodmanClient
 
 from src.common.logging import logger
-from src.common.model import ModelConfig, SystemResources
+from src.common.model import SystemResources
 from src.tag_containers.model import ContainerInfo
 from src.tag_containers.runtime.abstract import SessionAPI
 from src.tag_containers.runtime.model import MediaItem, MessagePage, ModelInfo, SessionSpec, SessionState
@@ -27,8 +27,8 @@ class StdinRuntime:
     def __init__(
         self,
         pclient: PodmanClient,
-        name: str,
-        model_config: ModelConfig,
+        image: str,
+        resources: SystemResources,
         # host directory containing all media sent to sessions, mounted read-only
         media_root: str,
         # host directory for the output file and logs
@@ -38,8 +38,8 @@ class StdinRuntime:
         env: dict[str, str],
     ):
         self.pclient = pclient
-        self._name = name
-        self.model_config = model_config
+        self.image = image
+        self.resources = resources
         self.media_root = os.path.abspath(media_root)
         self.output_path = os.path.join(run_dir, "output.jsonl")
         self.logs_path = os.path.join(run_dir, "log.out")
@@ -65,7 +65,7 @@ class StdinRuntime:
         """Reserves the gpu. The container process starts with the session."""
         with self._lock:
             if self._started:
-                raise RuntimeError(f"Runtime {self._name} already started")
+                raise RuntimeError(f"Runtime for {self.image} already started")
             self._started = True
             self._gpuidx = gpuidx
 
@@ -87,10 +87,7 @@ class StdinRuntime:
             return self._exit_code()
 
     def required_resources(self) -> SystemResources:
-        return copy(self.model_config.resources)
-
-    def name(self) -> str:
-        return self._name
+        return copy(self.resources)
 
     def log_tail(self, n: int) -> list[str]:
         if not os.path.exists(self.logs_path):
@@ -99,8 +96,8 @@ class StdinRuntime:
             return [line.rstrip("\n") for line in deque(f, maxlen=n)]
 
     def container_info(self) -> ContainerInfo:
-        image = self.pclient.images.get(self.model_config.image)
-        return ContainerInfo(image_name=self.model_config.image, annotations=image.attrs.get("Annotations", {}))
+        image = self.pclient.images.get(self.image)
+        return ContainerInfo(image_name=self.image, annotations=image.attrs.get("Annotations", {}))
 
     # --- sessions ---
 
@@ -110,9 +107,9 @@ class StdinRuntime:
     def create_session(self, spec: SessionSpec) -> SessionAPI:
         with self._lock:
             if not self._started or self._stopped:
-                raise RuntimeError(f"Runtime {self._name} is not running")
+                raise RuntimeError(f"Runtime for {self.image} is not running")
             if self._session_id is not None:
-                raise RuntimeError(f"Runtime {self._name} already served session {self._session_id}")
+                raise RuntimeError(f"Runtime for {self.image} already served session {self._session_id}")
             self._session_id = spec.session_id
             try:
                 self._start_container(spec)
@@ -129,7 +126,7 @@ class StdinRuntime:
             if self._stdin is None:
                 raise RuntimeError(f"Session {session_id} is finished")
             paths = [self._to_container_path(item.path) for item in items]
-            logger.info(f"Sending {len(paths)} media files to container: {paths[:2]}...", runtime=self._name)
+            logger.info(f"Sending {len(paths)} media files to container: {paths[:2]}...")
             self._stdin.sendall(("\n".join(paths) + "\n").encode())
 
     def _finish(self, session_id: str) -> None:
@@ -171,7 +168,7 @@ class StdinRuntime:
 
     def _check_session(self, session_id: str) -> None:
         if session_id != self._session_id:
-            raise KeyError(f"Unknown session {session_id} on runtime {self._name}")
+            raise KeyError(f"Unknown session {session_id} on runtime for {self.image}")
 
     def _start_container(self, spec: SessionSpec) -> None:
         os.makedirs(os.path.dirname(self.output_path), exist_ok=True)
@@ -188,7 +185,7 @@ class StdinRuntime:
             env["ELV_INDEX_QID"] = index_qid
 
         kwargs = {
-            "image": self.model_config.image,
+            "image": self.image,
             "command": [
                 "--output-path", f"/elv/output/{os.path.basename(self.output_path)}",
                 "--params", json.dumps(params),
@@ -210,7 +207,7 @@ class StdinRuntime:
         if self._gpuidx is not None:
             kwargs["devices"] = [f"nvidia.com/gpu={self._gpuidx}"]
 
-        logger.info("starting container", runtime=self._name, image=self.model_config.image)
+        logger.info("starting container", image=self.image)
         container = self.pclient.containers.create(**kwargs)
         container.start()
         self._container = container
@@ -218,7 +215,7 @@ class StdinRuntime:
         deadline = time.time() + 10
         while self._container_status() != "running":
             if time.time() > deadline:
-                raise RuntimeError(f"Container did not start in time: {self._name}")
+                raise RuntimeError(f"Container did not start in time: {self.image}")
             time.sleep(0.1)
 
         self._stdin = _open_container_stdin(container)
@@ -231,10 +228,10 @@ class StdinRuntime:
             if self._container_status() == "running":
                 self._container.stop(timeout=5)
             if self._container_status() == "running":
-                logger.warning("Container did not stop in time, killing it", runtime=self._name)
+                logger.warning("Container did not stop in time, killing it")
                 self._container.kill()
         except Exception as e:
-            logger.opt(exception=e).warning("Error stopping container", runtime=self._name)
+            logger.opt(exception=e).warning("Error stopping container")
 
     def _close_stdin(self) -> None:
         if self._stdin is None:
@@ -277,7 +274,7 @@ class StdinRuntime:
                 try:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
-                    logger.warning("Skipping malformed output line", runtime=self._name, line=line[:200])
+                    logger.warning("Skipping malformed output line", line=line[:200])
                     continue
                 messages.append(self._to_protocol_message(msg))
         return messages
