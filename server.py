@@ -19,7 +19,6 @@ import uuid
 from src.api.arg_resolver import ArgsResolver
 from src.api.tenant_defaults import TenantDefaultsResolver
 from src.api.auth import Authenticator
-from src.service.impl.direct_api import DirectAPI
 from src.service.impl.queue_based import QueueService
 from src.service.dependency_resolver import DependencyResolver
 from src.status.get_info import UserInfoResolver
@@ -198,42 +197,6 @@ def _build_worker(cfg: AppConfig, model_configs: ModelConfigStore) -> TaggerWork
     )
 
 
-def create_app_direct(config: AppConfig) -> Flask:
-    """
-    Development tagger API - this does not support all handlers.
-
-    Standalone mode: API handlers call TaggerWorker directly."""
-    app = Flask(__name__)
-
-    model_configs = ModelConfigStore(config.model_configs)
-    worker = _build_worker(config, model_configs)
-    qfactory = QAPIFactory(config.content)
-    tenant_defaults = TenantDefaultsResolver(UserInfoResolver(config.user_info_resolver), qfactory)
-    arg_resolver = ArgsResolver(model_configs, qfactory, tenant_defaults)
-    app.config["state"] = {
-        "service": DirectAPI(worker, arg_resolver),
-        "status_service": TaggingStatusService(
-            tagstore=worker.tagstore, 
-            track_resolver=worker.track_resolver
-        ),
-        "authenticator": Authenticator(config.content.config_url),
-        "arg_resolver": arg_resolver,
-        # for listing API and config reload
-        "model_configs": model_configs,
-        "track_resolver": worker.track_resolver,
-        "worker": worker,  # Expose worker for testing purposes
-    }
-
-    def shutdown():
-        if not worker.shutdown_requested:
-            worker.cleanup()
-
-    atexit.register(shutdown)
-    configure_routes(app)
-    CORS(app)
-    return app
-
-
 def create_app_queue_based(config: AppConfig) -> Flask:
     """
     Production tagger API
@@ -312,12 +275,7 @@ def main():
     cfg = AppConfig.from_yaml(args.config)
     configure_logging(cfg.logging)
 
-    if args.standalone:
-        logger.info("starting in standalone mode")
-        app = create_app_direct(cfg)
-    else:
-        logger.info("starting in queue-based mode")
-        app = create_app_queue_based(cfg)
+    app = create_app_queue_based(cfg)
 
     server = create_server(app, host=args.host, port=args.port)
 
@@ -329,15 +287,11 @@ def main():
     signal.signal(signal.SIGTERM, _handle_exit_signal)
     signal.signal(signal.SIGINT, _handle_exit_signal)
 
-    if not args.standalone:
-        loop = app.config["state"]["loop"]
-        def _handle_sigusr1(signum, frame):
-            logger.info("Received SIGUSR1, entering quiesce mode")
-            loop.quiesce()
-        signal.signal(signal.SIGUSR1, _handle_sigusr1)
-    else:
-        # In standalone mode, SIGUSR1 behaves like SIGTERM
-        signal.signal(signal.SIGUSR1, _handle_exit_signal)
+    loop = app.config["state"]["loop"]
+    def _handle_sigusr1(signum, frame):
+        logger.info("Received SIGUSR1, entering quiesce mode")
+        loop.quiesce()
+    signal.signal(signal.SIGUSR1, _handle_sigusr1)
 
     def _handle_sighup(signum, frame):
         logger.info("Received SIGHUP, reloading model configs")
@@ -356,6 +310,5 @@ if __name__ == '__main__':
     parser.add_argument('--host', type=str, default="127.0.0.1")
     parser.add_argument('--config', type=str, default="config.yml")
     parser.add_argument('--directory', type=str)
-    parser.add_argument('--standalone', action='store_true', help='Run in standalone mode')
     args = parser.parse_args()
     main()

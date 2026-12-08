@@ -27,6 +27,7 @@ class TagSession:
         self._eof = False
         self._status: SessionStatus = "pending"
         self._failure: str | None = None
+        self._ended = threading.Event()
 
         self._offset = 0
         self._tags: list[ModelTag] = []
@@ -56,18 +57,18 @@ class TagSession:
             if self._api is not None:
                 self._call(self._api.finish)
 
-    def stop(self) -> None:
-        """Cancel the session. Messages read so far stay readable."""
+    def stop(self, error: str | None = None) -> None:
+        """
+        Cancel the session. Messages read so far stay readable.
+
+        With an error the session ends failed instead of stopped, e.g. when its runtime failed to start.
+        """
         with self._lock:
-            if self._is_terminal():
-                return
-            if self._api is not None:
-                try:
-                    self._api.delete()
-                except Exception as e:
-                    logger.opt(exception=e).warning("Failed to delete session on runtime", session=self.session_id)
-            self._status = "stopped"
-            self._api = None
+            self._stop(error)
+
+    def wait(self, timeout: float | None = None) -> bool:
+        """Block until the session ends. Returns False on timeout."""
+        return self._ended.wait(timeout)
 
     def new_tags(self) -> list[ModelTag]:
         """Tags since the last call."""
@@ -120,16 +121,41 @@ class TagSession:
     def _is_terminal(self) -> bool:
         return self._status in ("done", "failed", "stopped")
 
+    def _stop(self, error: str | None) -> None:
+        """stop() with the lock held."""
+        if self._is_terminal():
+            return
+        if error is None:
+            self._end("stopped")
+        else:
+            self._end("failed", error)
+
+    def _end(self, status: SessionStatus, failure: str | None = None) -> None:
+        """End the session, deleting it on the runtime to free its slot."""
+        self._delete_on_runtime()
+        self._status = status
+        if failure is not None:
+            self._failure = failure
+        self._api = None
+        self._ended.set()
+
     def _call(self, fn: Callable[..., T], *args) -> T | None:
         """Call the runtime, failing the session if it errors."""
         try:
             return fn(*args)
         except Exception as e:
             logger.opt(exception=e).error("Session call to runtime failed", session=self.session_id)
-            self._status = "failed"
-            self._failure = f"runtime error: {e}"
-            self._api = None
+            self._stop(f"runtime error: {e}")
             return None
+
+    def _delete_on_runtime(self) -> None:
+        """Best effort: free the session's slot on the runtime."""
+        if self._api is None:
+            return
+        try:
+            self._api.delete()
+        except Exception as e:
+            logger.opt(exception=e).warning("Failed to delete session on runtime", session=self.session_id)
 
     def _refresh(self) -> None:
         """Read new messages from the runtime into the cache."""
@@ -146,8 +172,7 @@ class TagSession:
                 return
             # a terminal state with no messages is the end of the stream
             if not page.messages:
-                self._status = page.state
-                self._api = None
+                self._end(page.state)
                 return
 
     def _parse(self, msg: dict) -> None:

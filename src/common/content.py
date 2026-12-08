@@ -192,7 +192,7 @@ class QAPI:
         return attr
 
     def __str__(self):
-        return f"Content(qid={self.qid}, qid={self.qid}, qhash={self.qhash}, qlib={self.qlib})"
+        return f"Content(qid={self.qid}, qwt={self.qwt}, qhash={self.qhash}, qlib={self.qlib})"
 
 class QAPIFactory:
     def __init__(self, cfg: ContentConfig):

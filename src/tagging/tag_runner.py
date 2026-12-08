@@ -163,7 +163,7 @@ class TagRunner:
             assert item.params is not None
             if item.id in self._running_jobs or item.id in self._failed_jobs:
                 continue
-            if not self.tagger.has_room(item.params.feature):
+            if not self.tagger.has_room(item.params.feature, item.tenant):
                 continue
             with logger.contextualize(**_item_log_context(item)):
                 self._try_start(item)
@@ -189,7 +189,7 @@ class TagRunner:
         assert item.params is not None
         try:
             content = Content(qid=item.qid, token=item.auth)
-            result = self.tagger.tag(content, item.params, log_context=_item_log_context(item))
+            result = self.tagger.tag(content, item.params, tenant=item.tenant, log_context=_item_log_context(item))
             logger.info("tag started", started=result.started, result=result.message)
         except Exception as e:
             logger.opt(exception=e).error("failed to start tagging job")

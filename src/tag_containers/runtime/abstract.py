@@ -66,8 +66,8 @@ class ContainerRuntime(Protocol):
 
     # --- sessions ---
 
-    def info(self) -> ModelInfo:
-        """Blocks until the container answers, up to a startup timeout."""
+    def info(self) -> ModelInfo | None:
+        """None until the container answers."""
         ...
 
     def create_session(self, spec: SessionSpec) -> SessionAPI:

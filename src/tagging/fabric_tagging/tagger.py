@@ -91,8 +91,8 @@ class TaggerWorker:
         self._schedule_upload_tick()
         self._schedule_heartbeat()
 
-    def tag(self, q: Content, args: TagArgs, log_context: dict = {}) -> TagStartResult:
-        request = TagRequest(q=q, args=args, log_context=log_context)
+    def tag(self, q: Content, args: TagArgs, tenant: str, log_context: dict = {}) -> TagStartResult:
+        request = TagRequest(q=q, args=args, tenant=tenant, log_context=log_context)
         return self._submit(request)
 
     def status(self, qid: str) -> list[TagStatusResult]:
@@ -108,7 +108,7 @@ class TaggerWorker:
         self._submit(request)
         self.actor_thread.join(timeout=5.0)
 
-    def has_room(self, feature: str) -> bool:
+    def has_room(self, feature: str, tenant: str) -> bool:
         """Checks if this model is served here and the system has the resources to start tagging with it now."""
         model_config = self.model_configs.snapshot().get(feature)
         if model_config is None:
@@ -240,7 +240,7 @@ class TaggerWorker:
         model_config = self._validate_args(args)
         logger.info("processing tag request", qid=q.qid)
 
-        job = self._initialize_job(q, args.feature, args, model_config, log_context=request.log_context)
+        job = self._initialize_job(q, args.feature, args, model_config, tenant=request.tenant, log_context=request.log_context)
 
         # human readable id for the job (qid, feature, stream)
         jobid = job.get_id()
@@ -256,7 +256,7 @@ class TaggerWorker:
 
             message.response_mailbox.put(Response(data=TagStartResult(job_id=jobid, started=True, message="Job started successfully"), error=None))
 
-    def _initialize_job(self, q: Content, feature: str, args: TagArgs, model_config: ModelConfig, log_context: dict) -> TagJob:
+    def _initialize_job(self, q: Content, feature: str, args: TagArgs, model_config: ModelConfig, tenant: str, log_context: dict) -> TagJob:
         """
         Initialize the starting state for a job and important context for its runtime
         """
@@ -329,6 +329,7 @@ class TaggerWorker:
                 q=q,
             ),
             stop_event=stop_event,
+            tenant=tenant,
             extra_log_context=log_context,
         )
 

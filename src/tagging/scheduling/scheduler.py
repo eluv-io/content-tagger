@@ -102,7 +102,7 @@ class ContainerScheduler:
 
     def status(self, jobid: str) -> ContainerJobStatus:
         """Get job status."""
-        logger.bind(extra={"jobid": jobid[:8]}).info("Received request to get status for job")
+        logger.bind(extra={"jobid": jobid[:8]}).debug("Received request to get status for job")
         response_queue = queue.Queue()
         message = Message(MessageType.GET_STATUS, {"jobid": jobid}, response_queue)
         self.mailbox.put(message)
@@ -307,7 +307,7 @@ class ContainerScheduler:
         else:
             logger.warning("Status requested for unknown job", extra=log_fields)
             status = None
-        logger.info("Returning job status", extra=log_fields)
+        logger.debug("Returning job status", extra=log_fields)
         assert message.response_queue is not None
         message.response_queue.put(status)
 

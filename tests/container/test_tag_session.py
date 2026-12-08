@@ -108,6 +108,7 @@ def test_drains_all_pages_when_terminal():
 
     assert len(s.new_tags()) == 5
     assert s.status() == "done"
+    assert api.deleted
     reads = len(api.reads)
     s.progress()
     assert len(api.reads) == reads
@@ -160,6 +161,27 @@ def test_runtime_error_fails_session():
     assert s.new_tags() == []
     assert s.status() == "failed"
     assert s.failure() == "runtime error: runtime gone"
+    assert api.deleted
     s.stop()
     assert s.status() == "failed"
-    assert not api.deleted
+
+
+def test_stop_with_error_fails_session():
+    s = TagSession("job1")
+    s.add_media([item("/m/a.mp4")])
+    s.stop(error="runtime failed to start")
+    assert s.status() == "failed"
+    assert s.failure() == "runtime failed to start"
+    s.add_media([item("/m/b.mp4")])
+    with pytest.raises(RuntimeError):
+        s.attach(FakeSessionAPI("job1", page_size=10))
+
+
+def test_stop_with_error_deletes_attached_session():
+    s = TagSession("job1")
+    api = FakeSessionAPI("job1", page_size=10)
+    s.attach(api)
+    s.stop(error="runtime died")
+    assert api.deleted
+    assert s.status() == "failed"
+    assert s.failure() == "runtime died"

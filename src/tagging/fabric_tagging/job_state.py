@@ -52,7 +52,7 @@ class TagJob:
     state: JobState
     # asynchronous stop event to signal the job to stop
     stop_event: threading.Event
-    # extra fields for the job's log lines, e.g. queue job id and tenant
+    tenant: str
     extra_log_context: dict
 
     def get_id(self) -> JobID:
