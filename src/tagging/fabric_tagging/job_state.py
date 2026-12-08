@@ -1,4 +1,5 @@
 import threading
+import time
 from dataclasses import dataclass, field
 
 from src.tagging.fabric_tagging.model import *
@@ -11,13 +12,9 @@ from src.tagging.fabric_tagging.media_state import MediaState
 class JobState:
     """Mutable state of the tagging job."""
     status: JobStateDescription
-    # internal handle used in the ContainerScheduler to identify the job
-    taghandle: str
     media: MediaState
     uploader: Uploader
-    container: TagSession
-    # callers can pass an event to be notified when tagging is done
-    tagging_done: threading.Event
+    session: TagSession
     fetch_retry_count: int
     warnings: list[str]
     error: str | None
@@ -28,18 +25,16 @@ class JobState:
     def starting(
         media: MediaState,
         uploader: Uploader,
-        container: TagSession,
+        session: TagSession,
     ) -> "JobState":
         """Create a JobState in starting state."""
         return JobState(
             status="Queued",
-            taghandle="",
             media=media,
             uploader=uploader,
             time_started=time.time(),
             time_ended=None,
-            tagging_done=threading.Event(),
-            container=container,
+            session=session,
             fetch_retry_count=0,
             warnings=[],
             error=None,

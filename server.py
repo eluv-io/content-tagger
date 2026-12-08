@@ -30,7 +30,8 @@ from src.tags.vectorstore.factory import VectorstoreFactory
 from src.tagging.fabric_tagging.source_resolver import SourceResolver
 from src.fetch.factory import FetchFactory
 from src.common.content import QAPIFactory
-from src.tag_containers.factory import ContainerFactory
+from src.tag_containers.runtime.factory import RuntimeFactory
+from src.tagging.scheduling.session_manager import TagSessionManager
 from src.tags.track_resolver import TrackResolver
 from src.common.logging import logger, configure_logging
 
@@ -184,10 +185,15 @@ def _build_worker(cfg: AppConfig, model_configs: ModelConfigStore) -> TaggerWork
     tagstore = create_tagstore(cfg.tagstore)
     vectorstores = VectorstoreFactory(cfg.vectorstore)
     track_resolver = TrackResolver(cfg.label_resolver, model_configs)
+    sessions = TagSessionManager(
+        scheduler=ContainerScheduler(cfg.system),
+        runtime_factory=RuntimeFactory(cfg.container_registry, media_root=cfg.tagger.media_dir),
+        model_configs=model_configs,
+        poll_interval=0.5,
+    )
     return TaggerWorker(
-        system_tagger=ContainerScheduler(cfg.system),
+        sessions=sessions,
         fetcher=FetchFactory(cfg.fetcher, create_tagstore(cfg.tagstore), qfactory),
-        container_factory=ContainerFactory(cfg.container_registry),
         model_configs=model_configs,
         tagstore=tagstore,
         vectorstores=vectorstores,

@@ -7,15 +7,14 @@ from typing import Any
 from datetime import datetime
 from uuid import uuid4 as uuid
 import os
-import json
 from src.common.logging.timing import timeit
 
 from src.fetch.model import *
 from src.tag_containers.session import TagSession
-from src.tag_containers.model import ContainerRequest, Progress
-from src.tag_containers.factory import ContainerFactory
+from src.tag_containers.model import Error, Progress
+from src.tag_containers.runtime.model import MediaItem, SessionSpec
 from src.tagging.fabric_tagging.source_resolver import SourceResolver
-from src.tagging.scheduling.scheduler import ContainerScheduler
+from src.tagging.scheduling.session_manager import TagSessionManager
 from src.common.content import Content
 from src.common.model import ModelConfig, ModelConfigStore
 from src.common.errors import *
@@ -58,8 +57,7 @@ class TaggerWorker:
 
     def __init__(
         self,
-        system_tagger: ContainerScheduler,
-        container_factory: ContainerFactory,
+        sessions: TagSessionManager,
         model_configs: ModelConfigStore,
         tagstore: Datastore,
         vectorstores: VectorstoreFactory,
@@ -69,8 +67,7 @@ class TaggerWorker:
         cfg: TaggerWorkerConfig,
     ):
 
-        self.system_tagger = system_tagger
-        self.container_factory = container_factory
+        self.sessions = sessions
         self.model_configs = model_configs
         self.tagstore = tagstore
         self.vectorstores = vectorstores
@@ -110,10 +107,9 @@ class TaggerWorker:
 
     def has_room(self, feature: str, tenant: str) -> bool:
         """Checks if this model is served here and the system has the resources to start tagging with it now."""
-        model_config = self.model_configs.snapshot().get(feature)
-        if model_config is None:
+        if feature not in self.model_configs.snapshot():
             return False
-        return self.system_tagger.has_room(model_config.resources)
+        return self.sessions.has_room(feature, tenant)
 
     def shutdown_requested(self) -> bool:
         return self.shutdown_signal
@@ -240,21 +236,19 @@ class TaggerWorker:
         model_config = self._validate_args(args)
         logger.info("processing tag request", qid=q.qid)
 
-        job = self._initialize_job(q, args.feature, args, model_config, tenant=request.tenant, log_context=request.log_context)
-
         # human readable id for the job (qid, feature, stream)
-        jobid = job.get_id()
+        jobid = JobID(qid=q.qid, feature=args.feature, stream=args.scope.get_stream())
         if jobid in self.jobstore.active_jobs:
             message.response_mailbox.put(Response(data=TagStartResult(job_id=jobid, started=False, message=f"A job with params {jobid} is already running"), error=None))
-        else:
-            # the container starts right away so the job holds its resources while it fetches
-            job.state.taghandle = self.system_tagger.start(job.state.container, log_context={"model": job.args.feature}, finished=job.state.tagging_done)
-            self.jobstore.active_jobs[jobid] = job
-            self._spawn(self._await_tagging, job)
+            return
 
-            self._submit_async(EnterFetchingPhase(job_id=jobid))
+        job = self._initialize_job(q, args.feature, args, model_config, tenant=request.tenant, log_context=request.log_context)
+        self.jobstore.active_jobs[jobid] = job
+        self._spawn(self._await_tagging, job)
 
-            message.response_mailbox.put(Response(data=TagStartResult(job_id=jobid, started=True, message="Job started successfully"), error=None))
+        self._submit_async(EnterFetchingPhase(job_id=jobid))
+
+        message.response_mailbox.put(Response(data=TagStartResult(job_id=jobid, started=True, message="Job started successfully"), error=None))
 
     def _initialize_job(self, q: Content, feature: str, args: TagArgs, model_config: ModelConfig, tenant: str, log_context: dict) -> TagJob:
         """
@@ -303,26 +297,26 @@ class TaggerWorker:
             hidden=model_config.tags.hidden,
         )
 
-        container = self.container_factory.get(ContainerRequest(
-            model_id=feature,
-            model_config=model_config,
-            media_dir=output_dir,
-            run_config=args.run_config,
-            job_id=q.qid + "-" + datetime.now().strftime("%Y%m%d%H%M") + "-" + str(uuid())[0:6],
-            # pass the token and qid in case they're needed for specialized use cases
-            q=q,
-            index_qid=args.index_qid or None,
-        ))
-
         if is_live and args.replace:
             num_deleted = delete_tags_by_model(self.tagstore, dest_q, feature)
             logger.info("cleared existing tags for live job", model=feature, qid=dest_q.qid, batches_deleted=num_deleted)
+
+        params = dict(args.run_config)
+        if args.index_qid:
+            params["index_qid"] = args.index_qid
+
+        session = self.sessions.create(feature, tenant, SessionSpec(
+            session_id=q.qid + "-" + datetime.now().strftime("%Y%m%d%H%M") + "-" + str(uuid())[0:6],
+            # the token and qid in case they're needed for specialized use cases
+            q=q,
+            params=params,
+        ))
 
         job = TagJob(
             state=JobState.starting(
                 media_state,
                 uploader,
-                container=container,
+                session=session,
             ),
             args=JobArgs(
                 **args.__dict__,
@@ -388,7 +382,8 @@ class TaggerWorker:
             if job.stop_event.is_set():
                 return
 
-            if job.state.container.is_content_aligned():
+            model_config = self.model_configs.snapshot().get(job.args.feature)
+            if model_config is not None and model_config.content_aligned:
                 for source in dl_res.sources:
                     source.offset = 0
 
@@ -449,32 +444,22 @@ class TaggerWorker:
             self._send_media(job, new_sources)
 
         if dl_res.done:
-            # signal to the container to stop accepting new media and shut down when done
-            job.state.container.send_eof()
+            # no more media; the session ends once the model has processed what it has
+            job.state.session.send_eof()
         else:
             self._submit_async(EnterFetchingPhase(job_id=jobid))
 
     def _send_media(self, job: TagJob, new_media: list[Source]) -> None:
-        """
-        Send the new media to the container for tagging via stdin
-        """
         fps = job.state.media.worker.metadata().fps
-        for s in new_media:
-            # write the sidecar json file with the media's medatata
-            self._write_source_metadata(s, fps)
-        job.state.container.add_media([s.filepath for s in new_media])
-
-    def _write_source_metadata(self, source: Source, fps: float | None) -> None:
-        """Write a <filepath>.meta.json sidecar so the container can see where the source sits in the content."""
-        path = source.filepath + ".meta.json"
-        tmp = path + ".tmp"
-        try:
-            with open(tmp, "w") as f:
-                frame_offset = round(source.offset * fps / 1000) if fps else None
-                json.dump({"offset_ms": source.offset, "frame_offset": frame_offset, "abs_pts": source.pts}, f)
-            os.replace(tmp, path)
-        except OSError as e:
-            logger.opt(exception=e).warning("failed to write source metadata", source=source.name, path=path)
+        job.state.session.add_media([
+            MediaItem(
+                path=s.filepath,
+                offset_ms=s.offset,
+                frame_offset=round(s.offset * fps / 1000) if fps else None,
+                abs_pts=s.pts,
+            )
+            for s in new_media
+        ])
 
     def _await_tagging(self, job: TagJob) -> None:
         try:
@@ -488,39 +473,35 @@ class TaggerWorker:
 
         logger.info("waiting for tagging to complete")
 
-        job.state.tagging_done.wait()
+        session = job.state.session
+        session.wait()
 
-        if job.stop_event.is_set():
-            logger.info("tagging was stopped via stop event")
+        status = session.status()
+        if job.stop_event.is_set() or status == "stopped":
+            logger.info("tagging was stopped")
             return
 
-        status = self.system_tagger.status(job.state.taghandle)
-        if status.status != "Completed":
-            container_errors = job.state.container.errors()
-            if container_errors:
-                error = RuntimeError(container_errors[-1].message)
-            else:
-                error = status.error or RuntimeError("Container exited unsuccessfully")
-            if status.status == "Failed":
-                self._log_container_failure(job.state.container, status.error, container_errors)
-            self._request_job_end(jobid, "Failed", error=error)
+        if status == "failed":
+            reason = session.failure() or "tagging failed"
+            self._log_session_failure(session, reason, session.errors())
+            self._request_job_end(jobid, "Failed", error=RuntimeError(reason))
             return
 
         # Request transition to complete phase
         self._submit(EnterCompletePhase(job_id=jobid))
 
-    def _log_container_failure(self, container: TagSession, reason: Exception | None, container_errors: list) -> None:
+    def _log_session_failure(self, session: TagSession, reason: str, model_errors: list[Error]) -> None:
         report = [f"reason: {reason}"]
-        if container_errors:
-            report.append("errors reported by container:")
-            report.extend(f"  {e.source_media or '-'}: {e.message}" for e in container_errors[-5:])
+        if model_errors:
+            report.append("errors reported by model:")
+            report.extend(f"  {e.source_media or '-'}: {e.message}" for e in model_errors[-5:])
         try:
-            tail = container.log_tail()
-            report.append(f"last {len(tail)} lines of {container.cfg.logs_path}:")
+            tail = self.sessions.log_tail(session, 50)
+            report.append(f"last {len(tail)} lines of container logs:")
             report.extend(f"  {line}" for line in tail)
         except Exception as e:
             report.append(f"could not read container logs: {e}")
-        logger.error("tagging container failed\n{}", "\n".join(report), container=container.name())
+        logger.error("tagging session failed\n{}", "\n".join(report), session=session.session_id)
 
     def _handle_enter_complete_phase(self, message: Message):
         """Phase 3: Update state to complete (actor thread)"""
@@ -551,7 +532,7 @@ class TaggerWorker:
         all_sources = metadata.sources
         downloaded_sources = [s.name for s in job.state.media.downloaded]
 
-        statuses = job.state.container.progress()
+        statuses = job.state.session.progress()
 
         tagged_sources = self._get_tagged_sources(job.state.media.downloaded, statuses)
 
@@ -565,7 +546,7 @@ class TaggerWorker:
         )
 
         try:
-            container_info = job.state.container.info()
+            container_info = self.sessions.container_info(job.state.session)
         except Exception as e:
             logger.opt(exception=e).warning("failed to get container info")
             container_info = ContainerInfo(image_name="", annotations={})
@@ -620,11 +601,11 @@ class TaggerWorker:
     def _summarize_status(self, job: TagJob) -> TagStatusResult:
         state = job.state
 
-        tagged_sources = self._get_tagged_sources(state.media.downloaded, state.container.progress())
+        tagged_sources = self._get_tagged_sources(state.media.downloaded, state.session.progress())
 
         downloaded_sources = [s.name for s in state.media.downloaded]
 
-        progress_ratio = state.container.progress_ratio()
+        progress_ratio = state.session.progress_ratio()
 
         uploaded_sources = state.uploader.get_uploaded_sources()
 
@@ -693,7 +674,7 @@ class TaggerWorker:
         
         self.shutdown_signal = True
         self.heartbeat_timer.cancel()
-        self.system_tagger.cleanup()
+        self.sessions.shutdown()
 
         message.response_mailbox.put(Response(data=None, error=None))
 
@@ -719,7 +700,7 @@ class TaggerWorker:
 
     def _log_heartbeat(self, tick: HeartbeatTick) -> None:
         jobs = list(self.jobstore.active_jobs.values())
-        sched = self.system_tagger.summary()
+        sched = self.sessions.summary()
         logger.info(
             "heartbeat",
             active_jobs=len(jobs),
@@ -810,12 +791,12 @@ class TaggerWorker:
 
         def cleanup():
             try:
-                self.system_tagger.stop(job.state.taghandle)
+                job.state.session.stop()
             except Exception as e:
-                logger.opt(exception=e).error("error stopping job")
+                logger.opt(exception=e).error("error stopping session")
 
-        if job.state.taghandle:
-            self._spawn(cleanup)
+        # deleting the session on the runtime can be slow
+        self._spawn(cleanup)
 
     def _request_job_end(
         self, 
@@ -848,10 +829,8 @@ class TaggerWorker:
         return True
 
     def __upload(self, job: TagJob, final: bool = False) -> None:
-        if not job.state.taghandle:
-            return
-        with timeit("getting tags from container", min_duration=0.5):
-            tags = job.state.container.new_tags()
+        with timeit("getting tags from session", min_duration=0.5):
+            tags = job.state.session.new_tags()
 
         stream_meta = job.state.media.worker.metadata()
 
@@ -859,7 +838,7 @@ class TaggerWorker:
         with timeit("aligning tags", min_duration=0.5):
             aligned_tags = align_tags(tags, job.state.media.downloaded, fps=stream_meta.fps)
 
-        statuses = job.state.container.progress()
+        statuses = job.state.session.progress()
 
         tagged_sources = adjust_progress_sources(statuses, job.state.media.downloaded)
 

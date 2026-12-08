@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 from src.common.logging import logger
 from src.common.model import ModelConfigStore
+from src.tag_containers.model import ContainerInfo
 from src.tag_containers.runtime.abstract import ContainerRuntime
 from src.tag_containers.runtime.factory import RuntimeFactory
 from src.tag_containers.runtime.model import SessionSpec
@@ -113,11 +114,19 @@ class TagSessionManager:
             return []
         return s.runtime.log_tail(n)
 
+    def container_info(self, session: TagSession) -> ContainerInfo:
+        """Image info of the session's runtime."""
+        with self._lock:
+            s = self._sessions[session.session_id]
+        return s.runtime.container_info()
+
     def summary(self) -> SchedulerSummary:
         return self.scheduler.summary()
 
     def shutdown(self) -> None:
-        """Stop the loop and all runtimes."""
+        """Stop the loop and all runtimes. Later calls do nothing."""
+        if self._exit.is_set():
+            return
         self._exit.set()
         self._thread.join()
         self.scheduler.cleanup()

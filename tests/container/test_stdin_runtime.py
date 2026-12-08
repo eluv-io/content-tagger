@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import time
@@ -75,7 +76,8 @@ def wait_for(cond, timeout: float = 10):
     raise TimeoutError("condition not met")
 
 def test_session_end_to_end(runtime: ContainerRuntime, videos):
-    assert runtime.info().max_sessions == 1
+    info = runtime.info()
+    assert info is not None and info.max_sessions == 1
     runtime.start(gpuidx=None)
     assert runtime.is_running()
 
@@ -98,6 +100,16 @@ def test_session_end_to_end(runtime: ContainerRuntime, videos):
     assert not runtime.is_running()
     assert runtime.exit_code() == 0
     assert any("GOT AUTH SET: True" in line for line in runtime.log_tail(50))
+
+def test_writes_media_sidecar(runtime: ContainerRuntime, videos):
+    """Legacy containers read where a file sits in the content from <path>.meta.json"""
+    runtime.start(gpuidx=None)
+    api = runtime.create_session(spec({}))
+    api.add_media([MediaItem(path=videos[0], offset_ms=10000, frame_offset=300, abs_pts=5)])
+    with open(videos[0] + ".meta.json") as f:
+        assert json.load(f) == {"offset_ms": 10000, "frame_offset": 300, "abs_pts": 5}
+    api.delete()
+
 
 def test_bad_media_reports_error(runtime: ContainerRuntime, media_root, videos):
     runtime.start(gpuidx=None)

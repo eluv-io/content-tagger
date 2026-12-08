@@ -58,6 +58,8 @@ class StdinRuntime:
         self._next_offset = 0
         self._file_pos = 0
         self._failed_emitted = False
+        # legacy containers exit non-zero without a reason, so the failure reports the model's last error
+        self._last_error: str | None = None
 
     # --- lifecycle ---
 
@@ -125,6 +127,8 @@ class StdinRuntime:
             self._check_session(session_id)
             if self._stdin is None:
                 raise RuntimeError(f"Session {session_id} is finished")
+            for item in items:
+                self._write_sidecar(item)
             paths = [self._to_container_path(item.path) for item in items]
             logger.info(f"Sending {len(paths)} media files to container: {paths[:2]}...")
             self._stdin.sendall(("\n".join(paths) + "\n").encode())
@@ -150,8 +154,14 @@ class StdinRuntime:
             exit_code = self._exit_code()
 
             messages = self._read_output()
+            for msg in messages:
+                if msg["type"] == "error":
+                    self._last_error = msg.get("message")
             if exit_code is not None and exit_code != 0 and not self._failed_emitted:
-                messages.append({"type": "failed", "message": f"container exited with code {exit_code}"})
+                reason = f"container exited with code {exit_code}"
+                if self._last_error:
+                    reason += f": {self._last_error}"
+                messages.append({"type": "failed", "message": reason})
                 self._failed_emitted = True
 
             start = self._next_offset
@@ -287,6 +297,17 @@ class StdinRuntime:
         if source_media:
             out["path"] = self._to_host_path(source_media)
         return out
+
+    def _write_sidecar(self, item: MediaItem) -> None:
+        """Legacy containers read where a file sits in the content from <path>.meta.json."""
+        path = item.path + ".meta.json"
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump({"offset_ms": item.offset_ms, "frame_offset": item.frame_offset, "abs_pts": item.abs_pts}, f)
+            os.replace(tmp, path)
+        except OSError as e:
+            logger.opt(exception=e).warning("failed to write media sidecar", path=path)
 
     def _to_container_path(self, host_path: str) -> str:
         if not os.path.isabs(host_path):

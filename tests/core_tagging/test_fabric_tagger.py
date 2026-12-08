@@ -10,11 +10,11 @@ from src.tags.datastore.model import Track
 from src.tags.tagstore.rest_tagstore import RestTagstore
 from src.tagging.fabric_tagging.tagger import TaggerWorker
 from src.tagging.fabric_tagging.model import TagStatusResult
-from src.tag_containers.model import ContainerRequest, Error, ModelTag
+from src.tag_containers.model import Error, ModelTag
 from src.fetch.model import *
 from src.common.content import Content
 from src.common.errors import BadRequestError, MissingResourceError
-from tests.core_tagging.conftest import FakeTagContainer, FakeWorker, PartialResultContainer
+from tests.core_tagging.conftest import FakeModelSession, FakeWorker
     
 def _status_for(
     reports: list[TagStatusResult],
@@ -28,7 +28,7 @@ def test_tag_success(fabric_tagger, q, sample_tag_args):
     """Test successful tagging job creation"""
     results = []
     for args in sample_tag_args:
-        result = fabric_tagger.tag(q, args)
+        result = fabric_tagger.tag(q, args, tenant="tenant1")
         results.append(result)
     
     # Check that jobs were started successfully
@@ -49,17 +49,17 @@ def test_tag_invalid_feature(fabric_tagger, q, make_tag_args):
     """Test tagging with invalid feature"""
     invalid_args = make_tag_args(feature="invalid_feature", stream="video")
     with pytest.raises(MissingResourceError, match="Invalid feature: invalid_feature"):
-        fabric_tagger.tag(q, invalid_args)
+        fabric_tagger.tag(q, invalid_args, tenant="tenant1")
 
 
 def test_tag_duplicate_job(fabric_tagger, q, sample_tag_args):
     """Test that duplicate jobs are rejected"""
     # Start first job
-    result1 = fabric_tagger.tag(q, sample_tag_args[0])
+    result1 = fabric_tagger.tag(q, sample_tag_args[0], tenant="tenant1")
     assert result1.started is True
     
     # Try to start same job again
-    result2 = fabric_tagger.tag(q, sample_tag_args[0])
+    result2 = fabric_tagger.tag(q, sample_tag_args[0], tenant="tenant1")
     assert result2.started is False
 
 
@@ -73,7 +73,7 @@ def test_status_with_jobs(fabric_tagger, q, sample_tag_args):
     """Test status retrieval with active jobs"""
     # Start jobs
     for args in sample_tag_args:
-        fabric_tagger.tag(q, args)
+        fabric_tagger.tag(q, args, tenant="tenant1")
     
     # Get status
     status = fabric_tagger.status(q.qid)
@@ -92,7 +92,7 @@ def test_status_completed_jobs(fabric_tagger, q, sample_tag_args):
     """Test status includes completed jobs"""
     # Start and complete jobs
     for args in sample_tag_args:
-        fabric_tagger.tag(q, args)
+        fabric_tagger.tag(q, args, tenant="tenant1")
     
     # Wait a bit for jobs to progress
     time.sleep(1)
@@ -113,7 +113,7 @@ def test_stop_running_job(fabric_tagger, q, sample_tag_args):
     """Test stopping a running job"""
     # Start jobs
     for args in sample_tag_args:
-        fabric_tagger.tag(q, args)
+        fabric_tagger.tag(q, args, tenant="tenant1")
     
     # Stop one job
     fabric_tagger.stop(q.qid, "caption")
@@ -135,7 +135,7 @@ def test_stop_nonexistent_job(fabric_tagger):
 
 def test_stop_finished_job(fabric_tagger, q, sample_tag_args):
     for args in sample_tag_args:
-        fabric_tagger.tag(q, args)
+        fabric_tagger.tag(q, args, tenant="tenant1")
     time.sleep(1)
     with pytest.raises(MissingResourceError):
         fabric_tagger.stop(q.qid, "caption")
@@ -149,7 +149,7 @@ def test_cleanup(fabric_tagger, q, sample_tag_args):
     """Test cleanup shuts down properly"""
     # Start some jobs
     for args in sample_tag_args:
-        fabric_tagger.tag(q, args)
+        fabric_tagger.tag(q, args, tenant="tenant1")
 
     time.sleep(1)
 
@@ -165,10 +165,11 @@ def test_cleanup(fabric_tagger, q, sample_tag_args):
     assert len(fabric_tagger.jobstore.active_jobs) == 0
     assert len(fabric_tagger.jobstore.inactive_jobs) == 2
 
-    assert fabric_tagger.system_tagger.exit_requested
+    scheduler = fabric_tagger.sessions.scheduler
+    assert scheduler.exit_requested
 
-    for job in fabric_tagger.system_tagger.jobs.values():
-        assert job.finished.is_set()
+    for job in scheduler.jobs.values():
+        assert job.jobstatus.time_ended is not None
         assert job.container.is_running() is False
 
 
@@ -192,7 +193,7 @@ def test_many_concurrent_jobs(fabric_tagger, make_tag_args):
     content_idx = 0
     for i, args in enumerate(all_args):
         content = contents[content_idx]
-        result = fabric_tagger.tag(content, args)
+        result = fabric_tagger.tag(content, args, tenant="tenant1")
         results.append(result)
         if i % 2 == 1:  # Move to next content after every 2 jobs
             content_idx += 1
@@ -227,7 +228,7 @@ def test_tags_uploaded_during_and_after_job(
 ):
     # Start jobs
     for args in sample_tag_args:
-        result = fabric_tagger.tag(q, args)
+        result = fabric_tagger.tag(q, args, tenant="tenant1")
         assert result.started is True
 
     tracks = ["speech_to_text", "object_detection"]
@@ -272,7 +273,7 @@ def test_tags_uploaded_during_and_after_job_through_status(
 ):
     # Same as test_tags_uploaded_during_and_after_job but using status to check job status instead of querying tagstore.
     for args in sample_tag_args:
-        fabric_tagger.tag(q, args)
+        fabric_tagger.tag(q, args, tenant="tenant1")
     
     timeout = 3
     start = time.time()
@@ -295,21 +296,18 @@ def test_tags_uploaded_during_and_after_job_through_status(
     assert 2 in counts
 
 
-def test_container_tags_method_fails(fabric_tagger, q, make_tag_args):
-    """Test that when container.new_tags() fails, the job fails gracefully and stops the container"""
+def test_container_tags_method_fails(fabric_tagger, q, make_tag_args, fake_runtime_factory):
+    """Test that when reading the session's messages fails, the job fails gracefully"""
 
-    class BrokenTagsContainer(FakeTagContainer):
-        def new_tags(self) -> list[ModelTag]:
+    class BrokenSession(FakeModelSession):
+        def messages(self, offset):
             raise RuntimeError("Simulated container tags() failure")
 
-    def get_side_effect(req: ContainerRequest) -> FakeTagContainer:
-        return BrokenTagsContainer(req.media_dir, req.model_id)
-
-    fabric_tagger.container_factory.get = get_side_effect
+    fake_runtime_factory.session_cls = BrokenSession
 
     args = make_tag_args(feature="caption", stream="video", destination_qid=q.qid)
 
-    result = fabric_tagger.tag(q, args)
+    result = fabric_tagger.tag(q, args, tenant="tenant1")
     assert result.started is True
 
     timeout = 3
@@ -327,30 +325,26 @@ def test_container_tags_method_fails(fabric_tagger, q, make_tag_args):
 
     final_status = fabric_tagger.status(q.qid)
     assert _status_for(final_status, "caption").status.status == "Failed"
-    assert _status_for(final_status, "caption").status.error == "Simulated container tags() failure"
+    assert _status_for(final_status, "caption").status.error == "runtime error: Simulated container tags() failure"
     assert len(fabric_tagger.jobstore.active_jobs) == 0
     assert len(fabric_tagger.jobstore.inactive_jobs) == 1
 
 
-def test_container_initialization_fails(fabric_tagger, q, make_tag_args):
+def test_container_initialization_fails(fabric_tagger, q, make_tag_args, fake_runtime_factory):
     """Test that when container initialization fails, tag() raises the error directly"""
 
-    class FailContainer(FakeTagContainer):
-        def start(self, gpu_idx: int | None=None) -> None:
-            raise RuntimeError("Simulated container start failure")
-        
-    fabric_tagger.container_factory.get = Mock(return_value=FailContainer("/fake/media/dir", "model_id"))
+    fake_runtime_factory.start_error = RuntimeError("Simulated container start failure")
 
     args = make_tag_args(feature="caption", stream="video", destination_qid=q.qid)
 
-    fabric_tagger.tag(q, args)
+    fabric_tagger.tag(q, args, tenant="tenant1")
 
     time.sleep(1)
 
     status = fabric_tagger.status(q.qid)
     job_status = _status_for(status, "caption").status
     assert job_status.status == "Failed"
-    assert job_status.error == "Simulated container start failure"
+    assert job_status.error == "runtime failed to start: Simulated container start failure"
 
 def wait_tag(fabric_tagger, batch_id, timeout):
     start = time.time()
@@ -365,23 +359,21 @@ def wait_tag(fabric_tagger, batch_id, timeout):
     pytest.fail("Job did not complete within timeout period")
 
 
-def test_container_nonzero_exit_code(fabric_tagger, q, make_tag_args):
+def test_container_nonzero_exit_code(fabric_tagger, q, make_tag_args, fake_runtime_factory):
     """Test that a container with non-zero exit code causes job to fail"""
 
-    class NonZeroExitContainer(FakeTagContainer):
-        def exit_code(self) -> int | None:
-            if self.is_stopped:
-                return 1
-            return None
+    class FailedSession(FakeModelSession):
+        def end_messages(self):
+            return [{"type": "failed", "message": "container exited with code 1"}]
 
-    def get_side_effect(req: ContainerRequest) -> FakeTagContainer:
-        return NonZeroExitContainer(req.media_dir, req.model_id)
+        def end_state(self):
+            return "failed"
 
-    fabric_tagger.container_factory.get = get_side_effect
+    fake_runtime_factory.session_cls = FailedSession
 
     args = make_tag_args(feature="caption", stream="video", destination_qid=q.qid)
 
-    result = fabric_tagger.tag(q, args)
+    result = fabric_tagger.tag(q, args, tenant="tenant1")
     assert result.started is True
 
     timeout = 3
@@ -409,7 +401,7 @@ def test_destination_qid_uploads_to_correct_qhit(sample_tag_args, fabric_tagger:
     q2 = q_legacy
 
     for args in sample_tag_args:
-        fabric_tagger.tag(q, dc_replace(args, destination_qid=q2.qid))
+        fabric_tagger.tag(q, dc_replace(args, destination_qid=q2.qid), tenant="tenant1")
 
     # Wait for job to complete
     wait_tag(fabric_tagger, q.qid, timeout=10)
@@ -427,7 +419,7 @@ def test_tags_have_timestamp_ms_field(fabric_tagger: TaggerWorker, q: Content, s
     """Test that uploaded tags include timestamp_ms in additional_info"""
     
     for args in sample_tag_args:
-        fabric_tagger.tag(q, args)
+        fabric_tagger.tag(q, args, tenant="tenant1")
 
     wait_tag(fabric_tagger, q.qid, timeout=5)
     
@@ -445,34 +437,25 @@ def test_tags_have_timestamp_ms_field(fabric_tagger: TaggerWorker, q: Content, s
         assert tag.additional_info["timestamp_ms"] > 0
 
 
-def test_source_metadata_sidecar_written(fabric_tagger: TaggerWorker, q: Content, sample_tag_args):
-    """Each source sent to the container gets a <filepath>.meta.json with its offset and pts"""
-    fabric_tagger.tag(q, sample_tag_args[0])
+def test_media_items_carry_source_position(fabric_tagger: TaggerWorker, q: Content, sample_tag_args, fake_runtime_factory):
+    """Each source is sent to the session with its offset and pts"""
+    fabric_tagger.tag(q, sample_tag_args[0], tenant="tenant1")
     wait_tag(fabric_tagger, q.qid, timeout=5)
 
-    media_dir = fabric_tagger._output_dir_from_q(q)
-    metas = {}
-    for name in ["video1.mp4", "video2.mp4"]:
-        with open(os.path.join(media_dir, name + ".meta.json")) as f:
-            metas[name] = json.load(f)
-
-    assert metas == {
-        "video1.mp4": {"offset_ms": 0, "frame_offset": 0, "abs_pts": None},
-        "video2.mp4": {"offset_ms": 10000, "frame_offset": 300, "abs_pts": None},
+    [session] = fake_runtime_factory.sessions()
+    items = {os.path.basename(m.path): (m.offset_ms, m.frame_offset, m.abs_pts) for m in session.media}
+    assert items == {
+        "video1.mp4": (0, 0, None),
+        "video2.mp4": (10000, 300, None),
     }
 
 
 def test_uploaded_sources_respects_model_progress(fabric_tagger, q, make_tag_args):
     """Test that a source producing zero tags is marked as failed in job status"""
-    
-    def get_side_effect(req: ContainerRequest) -> FakeTagContainer:
-        return PartialResultContainer(req.media_dir, req.model_id)
-    
-    fabric_tagger.container_factory.get = get_side_effect
-    
+
     args = make_tag_args(feature="caption", stream="video")
     
-    fabric_tagger.tag(q, args)
+    fabric_tagger.tag(q, args, tenant="tenant1")
     wait_tag(fabric_tagger, q.qid, timeout=5)
     
     status = fabric_tagger.status(q.qid)
@@ -484,25 +467,20 @@ def test_uploaded_sources_respects_model_progress(fabric_tagger, q, make_tag_arg
     assert report.status.error is None
 
 
-def test_track_override_uploads_to_multiple_tracks(fabric_tagger, q, make_tag_args):
+def test_track_override_uploads_to_multiple_tracks(fabric_tagger, q, make_tag_args, fake_runtime_factory):
     """Test that model tags with different tracks are uploaded to different tagstore tracks"""
 
-    class MultiTrackContainer(FakeTagContainer):
-        def new_tags(self) -> list[ModelTag]:
-            tags = []
-            finished_files = self.media_files if self.is_stopped else self.media_files[:-1]
-            for i, filepath in enumerate(finished_files):
-                tags.append(ModelTag(0, 5000, f"default_track_tag_{i}", filepath, "", None))
-                tags.append(ModelTag(5000, 10000, f"pretty_track_tag_{i}", filepath, "pretty", None))
-            return tags
+    class MultiTrackSession(FakeModelSession):
+        def tag_messages(self, i, path):
+            return [
+                {"type": "tag", "path": path, "start_time": 0, "end_time": 5000, "tag": f"default_track_tag_{i}"},
+                {"type": "tag", "path": path, "start_time": 5000, "end_time": 10000, "tag": f"pretty_track_tag_{i}", "track": "pretty"},
+            ]
 
-    def get_side_effect(req: ContainerRequest) -> FakeTagContainer:
-        return MultiTrackContainer(req.media_dir, req.model_id)
-
-    fabric_tagger.container_factory.get = get_side_effect
+    fake_runtime_factory.session_cls = MultiTrackSession
 
     args = make_tag_args(feature="asr", stream="audio")
-    fabric_tagger.tag(q, args)
+    fabric_tagger.tag(q, args, tenant="tenant1")
     wait_tag(fabric_tagger, q.qid, timeout=5)
 
     default_tags = fabric_tagger.tagstore.find_tags(q=q, track="speech_to_text")
@@ -515,7 +493,7 @@ def test_uploaded_track_label(fabric_tagger: TaggerWorker, q, make_tag_args):
     
     args = make_tag_args(feature="caption", stream="video")
     
-    fabric_tagger.tag(q, args)
+    fabric_tagger.tag(q, args, tenant="tenant1")
     wait_tag(fabric_tagger, q.qid, timeout=5)
     
     track_arg = fabric_tagger.track_resolver.resolve(args.feature)[0]
@@ -529,28 +507,15 @@ def test_uploaded_track_label(fabric_tagger: TaggerWorker, q, make_tag_args):
     assert track.name == track_arg.name
     assert track.label == track_arg.label
 
-def test_default_defer_to_model_track(fabric_tagger, q, make_tag_args):
-    class MultiTrackContainer(FakeTagContainer):
-        def new_tags(self) -> list[ModelTag]:
-            tags = []
-            finished_files = self.media_files if self.is_stopped else self.media_files[:-1]
-            for i, filepath in enumerate(finished_files):
-                tags.append(ModelTag(
-                    start_time=0,
-                    end_time=5000,
-                    data=f"default_track_tag_{i}",
-                    source_media=filepath,
-                    model_track="random_track"
-                ))
-            return tags
+def test_default_defer_to_model_track(fabric_tagger, q, make_tag_args, fake_runtime_factory):
+    class RandomTrackSession(FakeModelSession):
+        def tag_messages(self, i, path):
+            return [{"type": "tag", "path": path, "start_time": 0, "end_time": 5000, "tag": f"default_track_tag_{i}", "track": "random_track"}]
 
-    def get_side_effect(req: ContainerRequest) -> FakeTagContainer:
-        return MultiTrackContainer(req.media_dir, req.model_id)
-
-    with patch.object(fabric_tagger.container_factory, "get", side_effect=get_side_effect):
-        args = make_tag_args(feature="asr", stream="audio")
-        fabric_tagger.tag(q, args)
-        wait_tag(fabric_tagger, q.qid, timeout=5)
+    fake_runtime_factory.session_cls = RandomTrackSession
+    args = make_tag_args(feature="asr", stream="audio")
+    fabric_tagger.tag(q, args, tenant="tenant1")
+    wait_tag(fabric_tagger, q.qid, timeout=5)
 
     default_tags = fabric_tagger.tagstore.find_tags(q=q, track="random_track")
     assert len(default_tags) == 2
@@ -566,7 +531,7 @@ def test_fetcher_returns_no_sources(fabric_tagger, q, make_tag_args):
 
     with patch.object(fabric_tagger.fetcher, "get_session", return_value=fake_session):
         args = make_tag_args(feature="caption", stream="video")
-        result = fabric_tagger.tag(q, args)
+        result = fabric_tagger.tag(q, args, tenant="tenant1")
         assert result.started is True
         wait_tag(fabric_tagger, q.qid, timeout=2)
 
@@ -587,7 +552,7 @@ def test_batch_report_on_success(fabric_tagger, q, make_tag_args):
     Also check suffix while we're at it
     """
     args = make_tag_args(feature="caption", stream="video", track_suffix="test suffix")
-    result = fabric_tagger.tag(q, args)
+    result = fabric_tagger.tag(q, args, tenant="tenant1")
     assert result.started
 
     wait_tag(fabric_tagger, q.qid, timeout=5)
@@ -614,7 +579,7 @@ def test_replace(
 
     args = make_tag_args(feature="caption", stream="video")
 
-    fabric_tagger.tag(q, args)
+    fabric_tagger.tag(q, args, tenant="tenant1")
     wait_tag(fabric_tagger, q.qid, timeout=5)
 
     first_batch = fabric_tagger.tagstore.find_batches(q=q, track="object_detection")[0].id
@@ -623,7 +588,7 @@ def test_replace(
     timestamps = tuple(sorted(t.additional_info["timestamp_ms"] for t in tags if t.additional_info is not None))
 
     args = make_tag_args(feature="caption", stream="video", replace=True)
-    fabric_tagger.tag(q, args)
+    fabric_tagger.tag(q, args, tenant="tenant1")
     wait_tag(fabric_tagger, q.qid, timeout=5)
 
     new_batches = [b.id for b in fabric_tagger.tagstore.find_batches(q=q, track="object_detection")]
@@ -638,7 +603,7 @@ def test_replace(
 
     # try with replace = False
     args = make_tag_args(feature="caption", stream="video", replace=False)
-    fabric_tagger.tag(q, args)
+    fabric_tagger.tag(q, args, tenant="tenant1")
     wait_tag(fabric_tagger, q.qid, timeout=5)
 
     # doing this weird stuff for now cause prod tagstore does shadowing and local one doesn't
@@ -663,7 +628,7 @@ def test_second_run_has_no_parts(fabric_tagger, q, make_tag_args):
 
     args = make_tag_args(feature="caption", stream="video", replace=False)
 
-    fabric_tagger.tag(q, args)
+    fabric_tagger.tag(q, args, tenant="tenant1")
     wait_tag(fabric_tagger, q.qid, timeout=5)
 
     status = fabric_tagger.status(q.qid)
@@ -674,7 +639,7 @@ def test_second_run_has_no_parts(fabric_tagger, q, make_tag_args):
     assert len(status1.status.tagged_sources) == 2
 
     # Start same job again
-    fabric_tagger.tag(q, args)
+    fabric_tagger.tag(q, args, tenant="tenant1")
     wait_tag(fabric_tagger, q.qid, timeout=5)
 
     status = fabric_tagger.status(q.qid)
@@ -685,7 +650,7 @@ def test_second_run_has_no_parts(fabric_tagger, q, make_tag_args):
     assert len(status1.status.tagged_sources) == 0
 
     args.replace = True
-    fabric_tagger.tag(q, args)
+    fabric_tagger.tag(q, args, tenant="tenant1")
     wait_tag(fabric_tagger, q.qid, timeout=5)
 
     status = fabric_tagger.status(q.qid)
@@ -701,7 +666,7 @@ def test_upload_fail_propagates(fabric_tagger, q, make_tag_args):
 
     args = make_tag_args(feature="caption", stream="video")
 
-    fabric_tagger.tag(q, args)
+    fabric_tagger.tag(q, args, tenant="tenant1")
 
     time.sleep(1)
 
@@ -710,50 +675,44 @@ def test_upload_fail_propagates(fabric_tagger, q, make_tag_args):
     assert report.status.status == "Failed"
     assert report.status.error == "Simulated upload failure"
 
-def test_model_error_through_status(fabric_tagger, q, make_tag_args):
-    class ErrorContainer(FakeTagContainer):
-        def errors(self) -> list[Error]:
-            return [Error(source_media=self.media_files[0], message="Simulated model error")]
+def test_model_error_through_status(fabric_tagger, q, make_tag_args, fake_runtime_factory):
+    class ErrorSession(FakeModelSession):
+        def end_messages(self):
+            return [
+                {"type": "error", "path": self.media[0].path, "message": "Simulated model error"},
+                {"type": "failed", "message": "container exited with code 1: Simulated model error"},
+            ]
 
-        def exit_code(self) -> int | None:
-            return 1 if self.is_stopped else None
+        def end_state(self):
+            return "failed"
 
-    def get_side_effect(req: ContainerRequest) -> FakeTagContainer:
-        return ErrorContainer(req.media_dir, req.model_id)
-
-    fabric_tagger.container_factory.get = get_side_effect
+    fake_runtime_factory.session_cls = ErrorSession
 
     args = make_tag_args(feature="caption", stream="video")
 
-    fabric_tagger.tag(q, args)
+    fabric_tagger.tag(q, args, tenant="tenant1")
 
     time.sleep(1)
 
     status = fabric_tagger.status(q.qid)
     report = _status_for(status, "caption")
     assert report.status.status == "Failed"
-    assert report.status.error == "Simulated model error"
+    assert report.status.error == "container exited with code 1: Simulated model error"
 
-def test_job_fails_when_reading_container_errors_raises(fabric_tagger, q, make_tag_args):
-    """
-    Prior to the change that this test checks, it was possible that a container outputting bad json data would raise
-    an exception and crash the _await_tagging thread.
-    """
-    class BadOutputContainer(FakeTagContainer):
-        def errors(self) -> list[Error]:
-            raise ValueError("Missing source_media in container output message")
+def test_job_fails_on_invalid_message(fabric_tagger, q, make_tag_args, fake_runtime_factory):
+    """A malformed message from the runtime fails the job instead of crashing the _await_tagging thread."""
+    class BadOutputSession(FakeModelSession):
+        def tag_messages(self, i, path):
+            return [{"type": "tag", "path": path}]
 
-        def exit_code(self) -> int | None:
-            return 1 if self.is_stopped else None
+    fake_runtime_factory.session_cls = BadOutputSession
 
-    fabric_tagger.container_factory.get = lambda req: BadOutputContainer(req.media_dir, req.model_id)
-
-    fabric_tagger.tag(q, make_tag_args(feature="caption", stream="video"))
+    fabric_tagger.tag(q, make_tag_args(feature="caption", stream="video"), tenant="tenant1")
     time.sleep(1)
 
     report = _status_for(fabric_tagger.status(q.qid), "caption")
     assert report.status.status == "Failed"
-    assert report.status.error == "Missing source_media in container output message"
+    assert report.status.error is not None and report.status.error.startswith("invalid message from runtime")
 
 def test_part_download_warnings(fabric_tagger, q, make_tag_args):
     """Test that if some parts fail to download but job completes, the failed parts are reported in status"""
@@ -782,7 +741,7 @@ def test_part_download_warnings(fabric_tagger, q, make_tag_args):
 
     args = make_tag_args(feature="caption", stream="video")
 
-    fabric_tagger.tag(q, args)
+    fabric_tagger.tag(q, args, tenant="tenant1")
 
     wait_tag(fabric_tagger, q.qid, timeout=5)
 
@@ -813,7 +772,7 @@ def test_all_part_downloads_fail(fabric_tagger, q, make_tag_args):
 
     args = make_tag_args(feature="caption", stream="video")
 
-    fabric_tagger.tag(q, args)
+    fabric_tagger.tag(q, args, tenant="tenant1")
 
     time.sleep(1)
 
@@ -829,7 +788,7 @@ def test_unknown_container(fabric_tagger, q, make_tag_args):
     args = make_tag_args(feature="not exists", stream="video")
     
     with pytest.raises(MissingResourceError):
-        fabric_tagger.tag(q, args)
+        fabric_tagger.tag(q, args, tenant="tenant1")
 
 def test_download_fails(fabric_tagger, q, make_tag_args, temp_dir):
     """Test that if the fetcher fails to download sources, the job fails gracefully"""
@@ -842,7 +801,7 @@ def test_download_fails(fabric_tagger, q, make_tag_args, temp_dir):
 
     args = make_tag_args(feature="caption", stream="video", max_fetch_retries=0)
 
-    fabric_tagger.tag(q, args)
+    fabric_tagger.tag(q, args, tenant="tenant1")
 
     time.sleep(1)
 
@@ -853,18 +812,11 @@ def test_download_fails(fabric_tagger, q, make_tag_args, temp_dir):
 
 def test_content_aligned(fabric_tagger, q, make_tag_args, temp_dir):
 
-    class ContentAlignedContainer(FakeTagContainer):
-        def is_content_aligned(self):
-            return True
-        
-    def get_side_effect(req: ContainerRequest) -> FakeTagContainer:
-        return ContentAlignedContainer(req.media_dir, req.model_id)
-    
-    fabric_tagger.container_factory.get = get_side_effect
+    fabric_tagger.model_configs.snapshot()["caption"].content_aligned = True
 
     args = make_tag_args(feature="caption", stream="video", max_fetch_retries=0)
 
-    fabric_tagger.tag(q, args)
+    fabric_tagger.tag(q, args, tenant="tenant1")
 
     time.sleep(1.5)
 
@@ -878,7 +830,7 @@ def test_upload_batch_fails(fabric_tagger: TaggerWorker, q, make_tag_args):
 
     fabric_tagger.tagstore.update_batch = Mock(side_effect=RuntimeError("Failed upload"))
 
-    fabric_tagger.tag(q, args)
+    fabric_tagger.tag(q, args, tenant="tenant1")
 
     wait_tag(fabric_tagger, q.qid, timeout=10)
 
@@ -889,21 +841,18 @@ def test_upload_batch_fails(fabric_tagger: TaggerWorker, q, make_tag_args):
     assert len(list(fabric_tagger.jobstore.inactive_jobs.values())) == 1
     assert len(list(fabric_tagger.jobstore.active_jobs.values())) == 0
 
-def test_no_tags_still_creates_batch(fabric_tagger, q, make_tag_args):
+def test_no_tags_still_creates_batch(fabric_tagger, q, make_tag_args, fake_runtime_factory):
     """Test that even if no tags are produced, a batch is still created and upload_report is called with empty tags"""
 
-    class NoTagsContainer(FakeTagContainer):
-        def new_tags(self) -> list[ModelTag]:
+    class NoTagsSession(FakeModelSession):
+        def tag_messages(self, i, path):
             return []
 
-    def get_side_effect(req: ContainerRequest) -> FakeTagContainer:
-        return NoTagsContainer(req.media_dir, req.model_id)
-
-    fabric_tagger.container_factory.get = get_side_effect
+    fake_runtime_factory.session_cls = NoTagsSession
 
     args = make_tag_args(feature="caption", stream="video", max_fetch_retries=0)
 
-    fabric_tagger.tag(q, args)
+    fabric_tagger.tag(q, args, tenant="tenant1")
 
     wait_tag(fabric_tagger, q.qid, timeout=5)
 
@@ -920,12 +869,12 @@ def test_no_tags_still_creates_batch(fabric_tagger, q, make_tag_args):
     # even though we have no tags we still mark the sources tagged
     assert len(report["upload_status"]["tagged_sources"]) > 0
 
-def test_vector_tagging(fabric_tagger, q, make_tag_args):
-    fabric_tagger.container_factory.get = lambda req: FakeTagContainer(req.media_dir, req.model_id, output_vectors=True)
+def test_vector_tagging(fabric_tagger, q, make_tag_args, fake_runtime_factory):
+    fake_runtime_factory.output_vectors = True
 
     args = make_tag_args(feature="caption", stream="video", destination_qid=q.qid, index_qid="iq__test")
 
-    result = fabric_tagger.tag(q, args)
+    result = fabric_tagger.tag(q, args, tenant="tenant1")
     assert result.started is True
 
     wait_tag(fabric_tagger, q.qid, timeout=5)
@@ -949,7 +898,7 @@ def test_vector_tagging(fabric_tagger, q, make_tag_args):
 
     # tag again and check that no new parts are tagged
     args = make_tag_args(feature="caption", stream="video", destination_qid=q.qid, index_qid="iq__test", replace=False)
-    result = fabric_tagger.tag(q, args)
+    result = fabric_tagger.tag(q, args, tenant="tenant1")
     assert result.started is True
 
     wait_tag(fabric_tagger, q.qid, timeout=2)
@@ -958,7 +907,7 @@ def test_vector_tagging(fabric_tagger, q, make_tag_args):
     assert job_status.status == "Completed"
     assert len(job_status.total_sources) == 0
 
-def test_container_starts_before_media(fabric_tagger, q, make_tag_args):
+def test_container_starts_before_media(fabric_tagger, q, make_tag_args, fake_runtime_factory):
     """Test that the container is started while the fetcher has no media yet but isn't done (e.g. livestream not started)"""
 
     class WaitingFetchWorker(FetchSession):
@@ -975,21 +924,16 @@ def test_container_starts_before_media(fabric_tagger, q, make_tag_args):
 
     fabric_tagger.fetcher.get_session = Mock(return_value=WaitingFetchWorker())
 
-    containers = []
-    def get_side_effect(req: ContainerRequest) -> FakeTagContainer:
-        c = FakeTagContainer(req.media_dir, req.model_id, work_duration=10)
-        containers.append(c)
-        return c
-    
-    fabric_tagger.container_factory.get = get_side_effect
+    fake_runtime_factory.work_duration = 10
 
-    fabric_tagger.tag(q, make_tag_args(feature="caption", stream="video"))
+    fabric_tagger.tag(q, make_tag_args(feature="caption", stream="video"), tenant="tenant1")
 
     time.sleep(0.5)
 
-    assert len(containers) == 1
-    assert containers[0].is_started
-    assert containers[0].media_files == []
+    assert len(fake_runtime_factory.runtimes) == 1
+    assert fake_runtime_factory.runtimes[0].started
+    [session] = fake_runtime_factory.sessions()
+    assert session.media == []
     report = _status_for(fabric_tagger.status(q.qid), "caption")
     assert report.status.status in ("Fetching content", "Tagging content")
 

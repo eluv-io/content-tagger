@@ -13,12 +13,11 @@ from src.common.errors import MissingResourceError
 from src.common.model import ModelConfigStore
 from src.service.impl.queue_based import QueueService
 from src.service.model import *
-from src.tag_containers.containers import TagContainer
 from src.tagging.fabric_tagging.queue.model import ListJobArgs
 from src.common.content import Content
 from src.tagging.fabric_tagging.model import JobStatus, TagStatusResult
 from src.tagging.tag_runner import TagRunner, TagRunnerConfig, WorkerFilters
-from tests.core_tagging.conftest import FakeTagContainer, enqueue
+from tests.core_tagging.conftest import enqueue
 
 def _wait_for_status(
     client: QueueService,
@@ -136,10 +135,6 @@ def test_stop_running_job(queue_client, q, make_tag_args, tag_runner):
     
 def test_job_progress(queue_client, q, make_tag_args, tag_runner):
     args = make_tag_args(feature="caption", stream="video")
-    #def set_report_progress(container: FakeTagContainer) -> FakeTagContainer:
-    #    container.report_progress = True
-    #    return container
-    #tag_runner.tagger.container_factory.get = 
     enqueue(queue_client, q, [args])
     time.sleep(2)
     status = queue_client.status(StatusArgs(q.qid, None, None, None))[0]

@@ -166,7 +166,12 @@ class TagSession:
             if page is None:
                 return
             for msg in page.messages:
-                self._parse(msg)
+                try:
+                    self._parse(msg)
+                except Exception as e:
+                    logger.opt(exception=e).error("Invalid message from runtime", session=self.session_id, msg=msg)
+                    self._stop(f"invalid message from runtime: {e!r}")
+                    return
             self._offset = page.next_offset
             if page.state == "running":
                 return

@@ -5,7 +5,7 @@ import time
 from unittest.mock import Mock
 import pytest
 
-from src.common.model import ModelConfigStore
+from src.common.model import ModelConfigStore, SystemResources
 from src.api.tagging.request_format import JobSpec, StartJobsRequest
 from src.common.content import Content
 from src.fetch.model import *
@@ -19,6 +19,8 @@ from src.tagging.fabric_tagging.queue.model import CreateQueueItem
 from src.tagging.tag_runner import TagRunner, TagRunnerConfig
 from src.service.impl.queue_based import QueueService
 from src.tagging.scheduling.scheduler import ContainerScheduler
+from src.tagging.scheduling.session_manager import TagSessionManager
+from src.tag_containers.runtime.model import MediaItem, MessagePage, ModelInfo, SessionSpec, SessionState
 from src.tagging.scheduling.model import SysConfig
 from src.tags.track_resolver import TrackArgs, TrackResolver, LabelResolverConfig
 
@@ -52,9 +54,9 @@ def media_dir(temp_dir: str) -> str:
 @pytest.fixture
 def model_configs():
     return {
-        "caption": Mock(type="video", track_outputs=["object_detection"], track_dependencies=[], resources={"gpu": 1, "cpu_juice": 5}, tags=Mock(hidden=False)),
-        "asr": Mock(type="audio", track_outputs=["speech_to_text"], track_dependencies=[], resources={"gpu": 1, "cpu_juice": 5}, tags=Mock(hidden=True)),
-        "ocr": Mock(type="video", track_outputs=["ocr"], track_dependencies=[], resources={"gpu": 1, "cpu_juice": 5}, tags=Mock(hidden=False)),
+        "caption": Mock(image="caption", content_aligned=False, type="video", track_outputs=["object_detection"], track_dependencies=[], resources={"gpu": 1, "cpu_juice": 5}, tags=Mock(hidden=False)),
+        "asr": Mock(image="asr", content_aligned=False, type="audio", track_outputs=["speech_to_text"], track_dependencies=[], resources={"gpu": 1, "cpu_juice": 5}, tags=Mock(hidden=True)),
+        "ocr": Mock(image="ocr", content_aligned=False, type="video", track_outputs=["ocr"], track_dependencies=[], resources={"gpu": 1, "cpu_juice": 5}, tags=Mock(hidden=False)),
     }
 
 @pytest.fixture
@@ -81,198 +83,129 @@ def tagger_config(media_dir) -> TaggerWorkerConfig:
         upload_retry_delay=0.1,
     )
 
-class FakeTagContainer:
-    """Fake TagContainer that simulates work and asynchronous behavior."""
-    
-    def __init__(
-        self, 
-        media_dir: str, 
-        feature, 
-        work_duration: float = 0.5, 
-        report_progress: bool = True,
-        output_vectors: bool = False
-    ):
-        """
-        Initialize the FakeTagContainer.
-    
-        Args:
-            media: List of file paths or directory to process.
-            feature (str): The feature being tagged.
-            work_duration (float): Time in seconds to simulate work.
-        """
-        self.report_progress = report_progress
-        self.media_dir = media_dir
+class FakeModelSession:
+    """
+    Fake SessionAPI simulating a model: each file is tagged once the next one arrives, and the rest work_duration after
+    finish. Subclass and override tag_messages, end_messages and end_state to change the output.
+    """
+
+    def __init__(self, session_id: str, feature: str, work_duration: float, output_vectors: bool):
+        self.session_id = session_id
         self.feature = feature
         self.work_duration = work_duration
-        self.is_started = False
-        self.is_stopped = False
-        self.container = Mock()
-        self.container.attrs = {"State": {"ExitCode": 0}}
-        self.tag_call_count = 0
-        self.media_files = []
-        self.worker_thread = None
-        self._tag_cursor = 0
-        self._output_vectors = output_vectors
-        self._eof = threading.Event()
+        self.output_vectors = output_vectors
+        self.media: list[MediaItem] = []
+        self.finished_at: float | None = None
+        self.deleted = False
 
-    def start(self, gpu_idx: int | None = None) -> None:
-        """
-        Start the container and simulate work in a background thread.
+    # --- SessionAPI ---
 
-        Args:
-            gpu_idx (int | None): GPU index to use (if applicable).
-        """
-        
-        self.gpu_idx = gpu_idx
+    def add_media(self, items: list[MediaItem]) -> None:
+        self.media.extend(items)
 
-        # Simulate work in a background thread, like a real container it runs until it gets eof
-        def work():
-            self.is_started = True
-            self._eof.wait()
-            time.sleep(self.work_duration)
-            self.is_stopped = True
+    def finish(self) -> None:
+        if self.finished_at is None:
+            self.finished_at = time.time()
 
-        self.worker_thread = threading.Thread(target=work, daemon=True)
-        self.worker_thread.start()
-    
+    def delete(self) -> None:
+        self.deleted = True
+
+    def messages(self, offset: int) -> MessagePage:
+        done = self.done_processing()
+        tagged = self.media if done else self.media[:-1]
+        msgs = []
+        for i, item in enumerate(tagged):
+            msgs += self.tag_messages(i, item.path)
+            msgs.append({"type": "progress", "path": item.path})
+            msgs.append({"type": "progress_ratio", "progress": (i + 1) / len(self.media)})
+        if done:
+            msgs += self.end_messages()
+        page = msgs[offset:]
+        return MessagePage(messages=page, next_offset=offset + len(page), state=self.end_state() if done else "running")
+
+    # --- test hooks, not part of SessionAPI: override in tests to change the fake model's output ---
+
+    def done_processing(self) -> bool:
+        return self.finished_at is not None and time.time() - self.finished_at >= self.work_duration
+
+    def tag_messages(self, i: int, path: str) -> list[dict]:
+        if self.output_vectors:
+            return [
+                {"type": "tag", "path": path, "start_time": 0, "end_time": 5000, "vector": [i, i + 0.1, i + 0.2]},
+                {"type": "tag", "path": path, "start_time": 5000, "end_time": 10000, "vector": [i + 0.3, i + 0.4, i + 0.5]},
+                # a regular tag too
+                {"type": "tag", "path": path, "start_time": 10000, "end_time": 15000, "tag": f"{self.feature}_tag_{i}_3"},
+            ]
+        return [
+            {"type": "tag", "path": path, "start_time": 0, "end_time": 5000, "tag": f"{self.feature}_tag_{i}"},
+            {"type": "tag", "path": path, "start_time": 5000, "end_time": 10000, "tag": f"{self.feature}_tag_{i}_2"},
+        ]
+
+    def end_messages(self) -> list[dict]:
+        return []
+
+    def end_state(self) -> SessionState:
+        return "done"
+
+
+class FakeRuntime:
+    def __init__(self, image: str, resources: SystemResources, factory: "FakeRuntimeFactory"):
+        self.image = image
+        self.resources = resources
+        self.factory = factory
+        self.started = False
+        self.stopped = False
+        self.sessions: list[FakeModelSession] = []
+
+    def start(self, gpuidx: int | None) -> None:
+        if self.factory.start_error:
+            raise self.factory.start_error
+        self.started = True
+
     def stop(self) -> None:
-        """
-        Stop the container and terminate the work.
-        """
-        self.is_stopped = True
+        self.stopped = True
 
     def is_running(self) -> bool:
-        """
-        Check if the container is still running.
+        return self.started and not self.stopped
 
-        Returns:
-            bool: True if the container is running, False otherwise.
-        """
-        return self.is_started and not self.is_stopped
-    
     def exit_code(self) -> int | None:
-        """
-        Get the exit code of the container.
+        return 0 if self.stopped else None
 
-        Returns:
-            int | None: Exit code if available, None otherwise.
-        """
-        if self.is_stopped:
-            return 0
-        return None
-    
-    def send_eof(self) -> None:
-        self._eof.set()
+    def required_resources(self) -> SystemResources:
+        return self.resources
 
-    def info(self) -> ContainerInfo:
-        return ContainerInfo(image_name=f"fake/{self.feature}", annotations={"io.test.fake": "1"})
-    
-    def add_media(self, new_media: list[str]) -> None:
-        self.media_files += new_media
+    def log_tail(self, n: int) -> list[str]:
+        return ["fake log line"]
 
-    def new_tags(self) -> list[ModelTag]:
-        all_tags = self._tags()
-        start = self._tag_cursor
-        self._tag_cursor = len(all_tags)
-        return all_tags[start:]
+    def container_info(self) -> ContainerInfo:
+        return ContainerInfo(image_name=f"fake/{self.image}", annotations={"io.test.fake": "1"})
 
-    def _tags(self) -> list[ModelTag]:
-        """
-        Return fake tags for the media files.
+    def info(self) -> ModelInfo | None:
+        return ModelInfo(api_version="1", max_sessions=1, params_schema=None)
 
-        Returns:
-            list[ModelTag]: List of fake tags for each file.
-        """
-        self.tag_call_count += 1
+    def create_session(self, spec: SessionSpec) -> FakeModelSession:
+        session = self.factory.session_cls(spec.session_id, self.image, self.factory.work_duration, self.factory.output_vectors)
+        self.sessions.append(session)
+        return session
 
-        tags = []
-        if not self.is_stopped:
-            finished_files = self.media_files[:-1]
-        else:
-            finished_files = self.media_files
 
-        for i, filepath in enumerate(finished_files):
-            # Create fake tags based on the feature
-            if not self._output_vectors:
-                data1 = f"{self.feature}_tag_{i}"
-                data2 = f"{self.feature}_tag_{i}_2"
-            else:
-                data1 = [i, i + 0.1, i + 0.2]
-                data2 = [i + 0.3, i + 0.4, i + 0.5]
+class FakeRuntimeFactory:
+    """Set the attributes to change the runtimes and sessions it makes from then on."""
 
-            fake_tags = [
-                ModelTag(
-                    start_time=0,
-                    end_time=5000,  # 5 seconds in ms
-                    data=data1,
-                    source_media=filepath,
-                    model_track=""
-                ),
-                ModelTag(
-                    start_time=5000,
-                    end_time=10000,  # 5-10 seconds in ms
-                    data=data2,
-                    source_media=filepath,
-                    model_track=""
-                )
-            ]
+    def __init__(self):
+        self.runtimes: list[FakeRuntime] = []
+        self.session_cls: type[FakeModelSession] = FakeModelSession
+        self.work_duration = 0.5
+        self.output_vectors = False
+        self.start_error: Exception | None = None
 
-            if self._output_vectors:
-                # Add a regular tag too for fun
-                fake_tags.append(
-                    ModelTag(
-                        start_time=10000,
-                        end_time=15000,  # 10-15 seconds in ms
-                        data=f"{self.feature}_tag_{i}_3",
-                        source_media=filepath,
-                        model_track=""
-                    )
-                )
+    def create(self, image: str, resources: SystemResources) -> FakeRuntime:
+        runtime = FakeRuntime(image, resources, self)
+        self.runtimes.append(runtime)
+        return runtime
 
-            tags.extend(fake_tags)
-
-        return tags
-    
-    def progress(self) -> list[Progress]:
-        finished_files = self.media_files[:-1] if not self.is_stopped else self.media_files
-        return [Progress(source_media=filepath) for filepath in finished_files]
-    
-    def progress_ratio(self) -> float | None:
-        if self.report_progress:
-            if not self.media_files:
-                return 1.0
-            finished_files = self.media_files[:-1] if not self.is_stopped else self.media_files
-            return (len(finished_files) / len(self.media_files))
-        return None
-    
-    def errors(self) -> list[Error]:
-        return []
-    
-    def name(self) -> str:
-        return f"FakeContainer-{self.feature}"
-    
-    def required_resources(self):
-        return {"gpu": 1, "cpu_juice": 5}
-    
-    def is_content_aligned(self) -> bool:
-        return False
-
-class PartialResultContainer(FakeTagContainer):
-    """
-    Don't return tag for last source
-    """
-
-    def tags(self) -> list[ModelTag]:
-        tags = super().new_tags()
-        sources = [t.source_media for t in tags]
-        if len(sources) > 1:
-            return [t for t in tags if t.source_media != sources[-1]]
-
-        return tags
-
-class FakeContainerFactory:
-    def get(self, req: ContainerRequest) -> FakeTagContainer:
-        return FakeTagContainer(req.media_dir, req.model_id)
+    def sessions(self) -> list[FakeModelSession]:
+        return [s for r in self.runtimes for s in r.sessions]
 
 class FakeWorker(FetchSession):
     """Fake DownloadWorker that creates test files"""
@@ -359,15 +292,16 @@ def fake_fetcher(media_dir):
 
 
 @pytest.fixture
-def system_tagger():
-    """Create a real ContainerScheduler for testing"""
-    return ContainerScheduler(cfg=SysConfig(gpus=["gpu", "gpu", "disabled"], resources={"cpu_juice": 100}))
+def fake_runtime_factory() -> FakeRuntimeFactory:
+    return FakeRuntimeFactory()
 
 
 @pytest.fixture
-def fake_container_factory():
-    """Create a fake ContainerFactory that returns mock containers with fake tags"""
-    return FakeContainerFactory()
+def session_manager(fake_runtime_factory, model_config_store):
+    scheduler = ContainerScheduler(cfg=SysConfig(gpus=["gpu", "gpu", "disabled"], resources={"cpu_juice": 100}))
+    m = TagSessionManager(scheduler, fake_runtime_factory, model_config_store, poll_interval=0.05) # type: ignore[arg-type]
+    yield m
+    m.shutdown()
 
 @pytest.fixture
 def source_resolver(tag_store, track_resolver):
@@ -376,11 +310,10 @@ def source_resolver(tag_store, track_resolver):
 
 
 @pytest.fixture
-def fabric_tagger(system_tagger, fake_container_factory, model_config_store, tag_store, vectorstores, fake_fetcher, track_resolver, tagger_config, source_resolver):
+def fabric_tagger(session_manager, model_config_store, tag_store, vectorstores, fake_fetcher, track_resolver, tagger_config, source_resolver):
     """Create a TaggerWorker instance for testing"""
     tagger = TaggerWorker(
-        system_tagger=system_tagger,
-        container_factory=fake_container_factory,
+        sessions=session_manager,
         model_configs=model_config_store,
         tagstore=tag_store,
         vectorstores=vectorstores,
