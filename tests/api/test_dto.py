@@ -39,6 +39,7 @@ def mock_content():
 @pytest.fixture
 def mock_qfactory():
     qfactory = Mock()
+    qfactory.create.return_value.live_audio_stream.return_value = "audio_1"
     return qfactory
 
 @pytest.fixture
@@ -774,3 +775,29 @@ def test_invalid_tenant_defaults(resolver, mock_content):
 
     with pytest.raises(BadRequestError):
         resolver.resolve(args, mock_content)
+
+def test_live_stream_defaults(resolver, mock_content):
+    resolver.is_live_content = Mock(return_value=True)
+
+    plain = resolver._set_defaults(mock_content, TaggerOptions(), JobSpec(model="object_detection"))
+    av = resolver._set_defaults(mock_content, TaggerOptions(), JobSpec(model="object_detection", overrides=TaggerOptions(scope={"audio_video": True})))
+
+    assert isinstance(plain.scope, LiveScope) and isinstance(av.scope, LiveScope)
+    assert (plain.scope.audio_video, plain.scope.stream) == (False, "video")
+    assert (av.scope.audio_video, av.scope.stream) == (True, "audio_1")
+
+def test_live_audio_video_explicit_stream(resolver, mock_content):
+    resolver.is_live_content = Mock(return_value=True)
+    job = JobSpec(model="object_detection", overrides=TaggerOptions(scope={"audio_video": True, "stream": "audio_2"}))
+
+    result = resolver._set_defaults(mock_content, TaggerOptions(), job)
+
+    assert isinstance(result.scope, LiveScope)
+    assert result.scope.stream == "audio_2"
+
+def test_live_audio_video_rejects_video_stream(resolver, mock_content):
+    resolver.is_live_content = Mock(return_value=True)
+    job = JobSpec(model="object_detection", overrides=TaggerOptions(scope={"audio_video": True, "stream": "video"}))
+
+    with pytest.raises(BadRequestError):
+        resolver._set_defaults(mock_content, TaggerOptions(), job)

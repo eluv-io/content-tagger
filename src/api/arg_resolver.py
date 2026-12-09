@@ -162,6 +162,9 @@ class ArgsResolver:
         scope_dict = nested_update(default_scope, defaults.scope)
         # override with per-model options provided in request
         scope_dict = nested_update(scope_dict, overrides.scope)
+
+        if scope_dict.get("type") == "livestream":
+            self._set_live_defaults(scope_dict, q)
         
         try:
             scope = self._map_scope(scope_dict)
@@ -190,6 +193,8 @@ class ArgsResolver:
             del scope_arg["stream"]
             return AssetScope(**scope_arg)
         elif scope_type == "livestream":
+            if scope_arg.get("audio_video") and scope_arg.get("stream") == LIVE_VIDEO_STREAM:
+                raise BadRequestError("With audio_video, stream must be an audio stream")
             return LiveScope(**scope_arg)
         elif scope_type == "tag-aligned":
             return TagAlignedScope(**scope_arg)
@@ -213,13 +218,22 @@ class ArgsResolver:
             else:
                 res["type"] = "video"
 
-        if "stream" not in res:
-            if model_type == "audio" and not is_live:
+        # live stream depends on audio_video, which the request can override, so it's set after merging
+        if "stream" not in res and not is_live:
+            if model_type == "audio":
                 res["stream"] = self.find_default_audio_stream(q)
             else:
                 res["stream"] = "video"
 
         return res
+
+    def _set_live_defaults(self, scope: dict[str, Any], q: Content) -> None:
+        if "stream" in scope:
+            return
+        if scope.get("audio_video"):
+            scope["stream"] = self.api_factory.create(q).live_audio_stream()
+        else:
+            scope["stream"] = LIVE_VIDEO_STREAM
 
 def _explicit(obj: Any) -> dict[str, Any]:
     """Fields of a request dataclass which were explicitly set (i.e. not None). Recurses into

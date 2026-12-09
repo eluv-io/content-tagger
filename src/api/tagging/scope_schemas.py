@@ -68,7 +68,17 @@ class AssetScopeSchema(Schema):
 
 class LiveScopeSchema(Schema):
     type = fields.Constant("livestream", dump_only=True, metadata={"description": _DISCRIMINATOR})
-    stream = fields.Str(metadata={"description": "Media stream"})
+    stream = fields.Str(
+        metadata={
+            "description": "Media stream. Defaults to \"video\", or with audio_video to the livestream's default audio stream (it must be an audio stream).",
+            "example": "audio_1",
+        }
+    )
+    audio_video = fields.Bool(
+        metadata={
+            "description": "Tag video segments with the audio from `stream` aligned to them. The video is always taken from the \"video\" stream.",
+        }
+    )
     segment_length = fields.Int(
         metadata={"description": "Tagging interval size (in seconds)"}
     )

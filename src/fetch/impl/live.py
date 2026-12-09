@@ -6,10 +6,11 @@ import os
 import threading
 import time
 
-from src.common.content import QAPI
-from src.fetch.model import DownloadResult, FetchSession, LiveScope, Source, MediaMetadata
+from src.common.content import QAPI, LiveMediaSegment
+from src.fetch.model import LIVE_VIDEO_STREAM, DownloadResult, FetchSession, LiveScope, Source, MediaMetadata
 from src.fetch.rate_limit import FetchRateLimiter
-from src.fetch.video_process import center_segment
+from src.fetch.impl.live_audio import LiveAudioAligner, segment_bounds
+from src.fetch.video_process import center_segment, mux_audio_video
 from src.common.logging import logger
 
 logger = logger.bind(module="live fetching")
@@ -38,6 +39,9 @@ class LiveWorker(FetchSession):
         # recording's forced keyframe interval in frames; the fabric snaps segments up to a multiple of it
         self.keyint = keyint
         self.output_dir = output_dir
+        self.audio: LiveAudioAligner | None = None
+        if scope.audio_video:
+            self.audio = LiveAudioAligner(qapi, scope.stream, os.path.join(output_dir, ".av_work"))
         self.exit = exit
         self.next_idx = 0
         self.ignore_sources = set(ignore_sources)
@@ -121,6 +125,31 @@ class LiveWorker(FetchSession):
         )
         return idx
 
+    def _download_audio_video(self, idx: int, save_path: str) -> LiveMediaSegment:
+        """Fetch video segment idx, then cut the audio to exactly its time range and mux the two."""
+        assert self.audio is not None
+        work_dir = self.audio.work_dir
+        os.makedirs(work_dir, exist_ok=True)
+        video_path = os.path.join(work_dir, f"video_{idx}.mp4")
+        audio_path = os.path.join(work_dir, f"audio_{idx}.wav")
+        try:
+            segment_info = self.qapi.live_media_segment(
+                object_id=self.qapi.id(),
+                dest_path=video_path,
+                segment_idx=idx,
+                segment_length=self.scope.segment_length,
+                stream=LIVE_VIDEO_STREAM
+            )
+            center_segment(video_path)
+            start, end = segment_bounds(segment_info)
+            self.audio.extract(start, end, audio_path)
+            mux_audio_video(video_path, audio_path, save_path)
+        finally:
+            for p in (video_path, audio_path):
+                if os.path.exists(p):
+                    os.remove(p)
+        return segment_info
+
     def _download(self) -> DownloadResult:
         """
         Downloads a single segment from a live stream.
@@ -151,17 +180,18 @@ class LiveWorker(FetchSession):
         filename = f"segment_{chunk_size}_{self.scope.stream}_{str(idx).zfill(4)}.mp4"
         save_path = os.path.join(self.output_dir, filename)
 
-        segment_info = self.qapi.live_media_segment(
-            object_id=self.qapi.id(),
-            dest_path=save_path,
-            segment_idx=idx,
-            segment_length=chunk_size,
-            stream=self.scope.stream
-        )
-
-        if self.scope.stream == "video":
-            # ideally we can do this in the API just in case we have a different stream name for video
-            center_segment(save_path)
+        if self.audio is not None:
+            segment_info = self._download_audio_video(idx, save_path)
+        else:
+            segment_info = self.qapi.live_media_segment(
+                object_id=self.qapi.id(),
+                dest_path=save_path,
+                segment_idx=idx,
+                segment_length=chunk_size,
+                stream=self.scope.stream
+            )
+            if self.scope.stream == LIVE_VIDEO_STREAM:
+                center_segment(save_path)
 
         seg_offset = segment_info.seg_offset_millis
         seg_idx = segment_info.seg_num

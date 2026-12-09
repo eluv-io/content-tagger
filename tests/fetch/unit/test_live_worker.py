@@ -1,3 +1,5 @@
+from fractions import Fraction
+import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -107,3 +109,46 @@ def test_live_edge_without_keyint_backs_off(temp_dir: str):
     # 4s at 30fps = 120 frames -> 9015 // 120 = 75, minus 2 for safety
     worker = make_edge_worker(temp_dir, keyint=None)
     assert worker._live_edge_idx() == 73
+
+def test_live_worker_audio_video(temp_dir: str, monkeypatch):
+    muxed = []
+    monkeypatch.setattr("src.fetch.impl.live.mux_audio_video", lambda v, a, dest: (muxed.append((v, a)), open(dest, "wb").close()))
+    extract = MagicMock()
+    monkeypatch.setattr("src.fetch.impl.live.LiveAudioAligner.extract", extract)
+
+    def fake_video_segment(object_id, dest_path, segment_idx, segment_length, stream):
+        open(dest_path, "wb").close()
+        return SimpleNamespace(
+            seg_num=segment_idx,
+            seg_offset_millis=segment_idx * 4004,
+            seg_offset_ts=segment_idx * 240240,
+            actual_ts=240240,
+            actual_duration_millis=4004,
+            actual_duration=4.004,
+            seg_time_epoch_millis=0,
+        )
+
+    qapi = MagicMock()
+    qapi.id.return_value = "iq__fake"
+    qapi.live_media_segment.side_effect = fake_video_segment
+    worker = LiveWorker(
+        qapi=qapi,
+        scope=LiveScope(stream="audio_1", audio_video=True, segment_length=4, max_duration=20),
+        rate_limiter=FetchRateLimiter(max_concurrent=1),
+        meta=MediaMetadata(sources=[], fps=60000 / 1001),
+        keyint=120,
+        ignore_sources=[],
+        output_dir=temp_dir,
+    )
+
+    sources = worker.download().sources + worker.download().sources
+
+    assert [c.kwargs["stream"] for c in qapi.live_media_segment.call_args_list] == ["video", "video"]
+    assert [c.args[:2] for c in extract.call_args_list] == [
+        (Fraction(0), Fraction(4004, 1000)),
+        (Fraction(4004, 1000), Fraction(8008, 1000)),
+    ]
+    assert [s.offset for s in sources] == [0, 4004]
+    assert all(os.path.exists(s.filepath) for s in sources)
+    # intermediate video and audio files are cleaned up
+    assert all(not os.path.exists(p) for pair in muxed for p in pair)

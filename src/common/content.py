@@ -9,7 +9,7 @@ import requests
 from cachetools.func import ttl_cache
 from elv_client_py import ElvClient
 
-from src.common.errors import BadRequestError, ExternalServiceError
+from src.common.errors import BadRequestError, ExternalServiceError, MissingResourceError
 from src.common.logging import logger
 from src.common.http import raise_for_status
 
@@ -34,8 +34,9 @@ class ContentConfig:
 
 @dataclass
 class LiveMediaSegment(ElvClient.LiveMediaSegment):
-    # segment start pts relative to the period start
+    # segment start pts relative to the period start, in the stream's timescale
     seg_offset_ts: int | None
+    actual_duration_millis: int | None
 
 class QAPI:
     """Content object representation and API wrapper.
@@ -164,6 +165,21 @@ class QAPI:
         except (requests.HTTPError, ValueError):
             return False
         return any(o.get("properties", {}).get("live", False) for o in options.values() if isinstance(o, dict))
+
+    def live_audio_stream(self) -> str:
+        """Name of the live recording's default audio stream."""
+        try:
+            ladder = self.content_object_metadata(
+                metadata_subtree="live_recording/recording_config/recording_params/ladder_specs",
+                resolve_links=False,
+            )
+        except requests.HTTPError:
+            ladder = None
+        # ladder spec media_type 2 = audio
+        specs = [spec for spec in ladder or [] if spec.get("media_type") == 2]
+        if specs:
+            return next((spec for spec in specs if spec.get("default")), specs[0])["stream_name"]
+        raise MissingResourceError(f"Could not determine the audio stream of {self.qid}, please specify scope.stream")
 
     def is_live_running(self) -> bool:
         """True if the livestream is currently running (has an edge write token)."""

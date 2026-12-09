@@ -47,9 +47,13 @@ class VideoScope(Scope):
     end_time: int = int(1e10)
     type: str = "video"
 
+LIVE_VIDEO_STREAM = "video"
+
 @dataclass
 class LiveScope(Scope):
     stream: str = ""
+    # segments are video with audio from `stream` aligned to it
+    audio_video: bool = False
     segment_length: int = 4
     max_duration: int | None = None
     # seconds to wait for the stream to start before failing
